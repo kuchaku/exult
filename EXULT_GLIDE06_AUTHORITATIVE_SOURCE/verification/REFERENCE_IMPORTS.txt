@@ -1,0 +1,6 @@
+DLL Name: dbghelp.dll
+DLL Name: KERNEL32.dll
+DLL Name: msvcrt.dll
+DLL Name: WINMM.dll
+DLL Name: WS2_32.dll
+DLL Name: SDL3.dll
