@@ -1,0 +1,7 @@
+PASS: settings round trip, complete-file validation, all 24 default bands, custom rates, toggles.
+WALK03: invalid settings; retaining previous settings
+PASS: live config reload, master toggle, graphics revision and malformed-file fallback.
+PASS: actual accepted-walk flag, transport exclusion, phase continuity, stationary fallback, 8-frame subdivision.
+PASS: contact/standing anchor geometry, reflected/mirrored weapon grips, directional passing bias, native NPC head registration.
+PASS: 720896 V3 pixels retain exact source palette indices.
+PASS: centered cell padding preserves weapon placement.

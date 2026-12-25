@@ -143,6 +143,7 @@ public:
 		}
 	}
 
+	bool is_paused() const { return paused != 0; }
 	void resume(uint32 curtime);
 };
 

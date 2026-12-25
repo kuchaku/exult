@@ -105,6 +105,7 @@ void Palette::fade(
  */
 
 void Palette::flash_red() {
+	Image_window::Immediate_presentation immediate(win);
 	const int savepal = palette;
 	set(PALETTE_RED);    // Palette 8 is the red one.
 	win->show();
@@ -389,6 +390,7 @@ void Palette::set_brightness(int bright) {
 }
 
 void Palette::fade_in(int cycles) {
+	Image_window::Immediate_presentation immediate(win);
 	if (cycles && fades_enabled) {
 		unsigned char fade_pal[768];
 		unsigned int  ticks = SDL_GetTicks() + 20;
@@ -443,6 +445,7 @@ void Palette::fade_in(int cycles) {
 }
 
 void Palette::fade_out(int cycles) {
+	Image_window::Immediate_presentation immediate(win);
 	faded_out = true;    // Be sure to set flag.
 	if (cycles && fades_enabled) {
 		unsigned char fade_pal[768];

@@ -48,9 +48,11 @@
 #include "frameseq.h"
 #include "frflags.h"
 #include "game.h"
+#include "formation_walk.h"
 #include "gameclk.h"
 #include "gamemap.h"
 #include "gamewin.h"
+#include "presentation_clock.h"
 #include "ignore_unused_variable_warning.h"
 #include "imagewin.h"
 #include "items.h"
@@ -69,6 +71,7 @@
 #include "ucscriptop.h"
 #include "usefuns.h"
 #include "weaponinf.h"
+#include "walk03_render.h"
 
 #include <algorithm> /* swap. */
 #include <cstdlib>
@@ -919,6 +922,7 @@ Game_object* Actor::find_blocking(const Tile_coord& tile, int dir) {
  */
 inline void Actor::movef(Map_chunk* old_chunk, Map_chunk* new_chunk, int new_sx, int new_sy, int new_frame, int new_lift) {
 	const Game_object_shared keep = shared_from_this();
+	const Tile_coord old_tile = get_tile();
 	if (old_chunk) {    // Remove from current chunk.
 		old_chunk->remove(this);
 	}
@@ -930,6 +934,16 @@ inline void Actor::movef(Map_chunk* old_chunk, Map_chunk* new_chunk, int new_sx,
 		set_lift(new_lift);
 	}
 	new_chunk->add(this);
+
+	// Successful step: publish the same motion component as every other
+	// moving world object. Direct teleports are handled by Game_object::move.
+	if (old_chunk && old_chunk->get_map() == new_chunk->get_map()) {
+		const int speed = frame_time > 0 ? frame_time : (action ? action->get_speed() : 0);
+		record_visual_step(old_tile, speed > 0 ? speed : gwin->get_std_delay(), Game::get_ticks(), new_frame >= 0 && (new_frame & 15) <= 2);
+	} else {
+		clear_visual_motion();
+	}
+
 }
 
 /**
@@ -1415,6 +1429,7 @@ void Actor::follow(const Actor* leader) {
 	if (Actor::is_dead() || !can_act()) {
 		return;    // Not when dead, paralyzed, or asleep.
 	}
+	if (follow_formation_slot(this, leader)) return;
 	int              delay = 0;
 	int              dist;    // How close to aim for.
 	const Tile_coord leaderpos = leader->get_tile();
@@ -1422,7 +1437,7 @@ void Actor::follow(const Actor* leader) {
 	Tile_coord       goal;
 	if (leader->is_moving()) {    // Figure where to aim.
 		// Aim for leader's dest.
-		dist    = 2 + party_id / 3;
+		dist = 2 + party_id / 3; // Original non-formation / offscreen recovery.
 		goal    = leader->get_dest();
 		goal.tx = Approach(pos.tx, goal.tx, dist);
 		goal.ty = Approach(pos.ty, goal.ty, dist);
@@ -1467,7 +1482,7 @@ void Actor::follow(const Actor* leader) {
 		}
 	}
 	if (goaldist - leaderdist >= 5) {
-		speed -= 20;    // Speed up if too far.
+		speed = std::max(1, speed - 20);    // Original boost, with a positive queue delay.
 	}
 	// Get window rect. in tiles.
 	const TileRect wrect     = gwin->get_win_tile_rect();
@@ -2093,31 +2108,69 @@ void Actor::paint() {
 		int yoff;
 		gwin->get_shape_location(this, xoff, yoff);
 		const bool invis = flags & (1L << Obj_flags::invisible);
+        // WALK03: one presentation pose and its matching weapon anchor.
+        walk03::Render_pose visual;
+        const double phase = gwin->visual_walk_phase(get_visual_motion());
+        if ((GAME_BG || GAME_SI) && !cheat.in_map_editor() && !gwin->in_combat() &&
+            get_casting_mode() != Actor::show_casting_frames &&
+            get_shapefile() == SF_SHAPES_VGA) {
+            const int stock = get_framenum() & 15;
+            if (phase >= 0 && walk02::eligible(npc_num == 0, stock, step_index)) {
+                bool humanoid = get_info().get_shape_class() == Shape_info::human;
+                // Selectable Avatar skins can have copied/variant shape info.
+                // Certify the live skin (not arbitrary polymorphs) explicitly.
+                if (!humanoid && npc_num == 0 && !get_flag(Obj_flags::polymorph)) {
+                    const auto* skin = Shapeinfo_lookup::GetSkinInfoSafe(this);
+                    const auto* base = Shapeinfo_lookup::GetBaseAvInfo(get_type_flag(tf_sex));
+                    humanoid = (skin && (get_shapenum() == skin->shape_num || get_shapenum() == skin->naked_shape))
+                        || (base && get_shapenum() == base->shape_num);
+                }
+                visual = walk03::frame(get_shapenum(), get_framenum() & 48, phase, GAME_BG,
+                        humanoid, npc_num == 0 || party_id >= 0);
+                // Don't display a replacement body with an invalid grip if a
+                // native weapon would have been visible in the stock pose.
+                if (visual.body && spots[lhand]) {
+                    int x,y,f;
+                    if (!figure_weapon_pos(x,y,f,&visual.hand) && figure_weapon_pos(x,y,f))
+                        visual = {};
+                }
+            }
+        }
+        Shape_frame* walk_frame = visual.body;
+        auto outline = [&](Pixel_colors pix) {
+            if (walk_frame) sman->paint_outline(xoff, yoff, walk_frame, pix);
+            else ShapeID::paint_outline(xoff, yoff, pix);
+        };
 		if (invis && party_id < 0 && npc_num != 0) {
 			return;    // Don't render invisible NPCs not in party.
 		} else if (invis) {
-			paint_invisible(xoff, yoff);
-		} else {
-			paint_shape(xoff, yoff, true);
-		}
+            if (walk_frame) sman->paint_invisible(xoff, yoff, walk_frame);
+            else paint_invisible(xoff, yoff);
+        } else if (walk_frame) {
+            unsigned char table[256];
+            auto* trans = get_palette_transform() ? Get_palette_transform_table(table) : nullptr;
+            sman->paint_shape(xoff, yoff, walk_frame, true, trans);
+        } else {
+            paint_shape(xoff, yoff, true);
+        }
 
-		paint_weapon();
+        paint_weapon(walk_frame ? &visual.hand : nullptr);
 		if (hit) {    // Want a momentary red outline.
-			ShapeID::paint_outline(xoff, yoff, HIT_PIXEL);
+			outline(HIT_PIXEL);
 		} else if (
 				flags
 				& ((1L << Obj_flags::protection) | (1L << Obj_flags::poisoned) | (1 << Obj_flags::cursed)
 				   | (1 << Obj_flags::charmed) | (1 << Obj_flags::paralyzed))) {
 			if (flags & (1L << Obj_flags::charmed)) {
-				ShapeID::paint_outline(xoff, yoff, CHARMED_PIXEL);
+				outline(CHARMED_PIXEL);
 			} else if (flags & (1L << Obj_flags::paralyzed)) {
-				ShapeID::paint_outline(xoff, yoff, PARALYZE_PIXEL);
+				outline(PARALYZE_PIXEL);
 			} else if (flags & (1L << Obj_flags::protection)) {
-				ShapeID::paint_outline(xoff, yoff, PROTECT_PIXEL);
+				outline(PROTECT_PIXEL);
 			} else if (flags & (1L << Obj_flags::cursed)) {
-				ShapeID::paint_outline(xoff, yoff, CURSED_PIXEL);
+				outline(CURSED_PIXEL);
 			} else {
-				ShapeID::paint_outline(xoff, yoff, POISON_PIXEL);
+				outline(POISON_PIXEL);
 			}
 		}
 	}
@@ -2126,11 +2179,11 @@ void Actor::paint() {
 /*
  *  Draw the weapon in the actor's hand (if any).
  */
-void Actor::paint_weapon() {
+void Actor::paint_weapon(const walk03::Attachment* visual) {
 	int weapon_x;
 	int weapon_y;
 	int weapon_frame;
-	if (figure_weapon_pos(weapon_x, weapon_y, weapon_frame)) {
+	if (figure_weapon_pos(weapon_x, weapon_y, weapon_frame, visual)) {
 		const int    shnum = get_effective_weapon_shape();
 		ShapeID      wsid(shnum, weapon_frame);
 		Shape_frame* wshape = wsid.get_shape();
@@ -2173,7 +2226,7 @@ void Actor::paint_weapon() {
 
 bool Actor::figure_weapon_pos(
 		int& weapon_x, int& weapon_y,    // Pos. rel. to NPC.
-		int& weapon_frame) {
+		int& weapon_frame, const walk03::Attachment* visual) {
 	unsigned char actor_x;
 	unsigned char actor_y;
 	unsigned char wx;
@@ -2182,7 +2235,7 @@ bool Actor::figure_weapon_pos(
 		return false;
 	}
 	// Get offsets for actor shape
-	const int myframe = get_framenum();
+	const int myframe = visual ? visual->frame : get_framenum();
 	get_info().get_weapon_offset(myframe & 0x1f, actor_x, actor_y);
 	// Get weapon frames for actor frame:
 	switch (myframe & 0x1f) {
@@ -2230,6 +2283,11 @@ bool Actor::figure_weapon_pos(
 	// actor_x will be 255 if (for example) the actor is lying down
 	// wx will be 255 if the actor is not holding a proper weapon
 	if (actor_x != 255 && wx != 255) {
+		if (visual) {
+            const auto p=walk03::weapon_position(actor_x,actor_y,wx,wy,(myframe&32)!=0,*visual);
+            weapon_x=p.x;weapon_y=p.y;
+            return true;
+        }
 		// Store offsets rel. to NPC.
 		weapon_x = wx - actor_x;
 		weapon_y = wy - actor_y;
@@ -4664,6 +4722,7 @@ void Main_actor::handle_event(
 			set_action(nullptr);
 		}
 
+		finalize_visual_step(Game::get_ticks(), delay);
 		gwin->get_tqueue()->add(curtime + delay, this, udata);
 	} else if (in_usecode_control() || get_flag(Obj_flags::paralyzed)) {
 		frame_time = 0;
@@ -5143,6 +5202,7 @@ void Npc_actor::update_schedule(
 
 void Npc_actor::paint() {
 	Actor::paint();               // Draw on screen.
+	if (gwin->is_presentation_only_pose()) return; // no game-state side effects on extra frames
 	if (dormant && schedule &&    // Resume schedule.
 								  // FOR NOW:  Not when in formation.
 		(party_id < 0 || !gwin->walk_in_formation || schedule_type != Schedule::follow_avatar)) {
@@ -5233,6 +5293,7 @@ void Npc_actor::handle_event(
 				set_action(nullptr);
 			}
 		}
+		finalize_visual_step(Game::get_ticks(), delay);
 		gwin->get_tqueue()->add(curtime + delay, this, udata);
 	}
 }

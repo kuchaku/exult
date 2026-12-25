@@ -35,6 +35,7 @@
 #include "headers/ios_state.hpp"
 #include "ucinternal.h"
 #include "ucscriptop.h"
+#include "lift_presentation_delay.h"
 #include "useval.h"
 
 #include <iomanip>
@@ -350,6 +351,10 @@ int Usecode_script::exec(
 	int          delay      = gwin->get_std_delay();    // Start with default delay.
 	bool         do_another = true;                     // Flag to keep going.
 	int          opcode;
+	// Keep a weak reference only to a vehicle whose actual lift changed
+	// in this callback. No extra movement, queue event or render clock.
+	Game_object_weak lifted_barge;
+	Tile_coord lifted_position;
 	// If a 1 follows, keep going.
 	for (; i < cnt && ((opcode = code->get_elem(i).get_int_value()) == 0x1 || do_another); i++) {
 		const Game_object_shared optr = obj.lock();
@@ -457,20 +462,20 @@ int Usecode_script::exec(
 		case Ucscript::remove:    // Remove obj.
 			usecode->remove_item(optr.get());
 			break;
-		case rise: {    // (For flying carpet.
-			Tile_coord t = optr->get_tile();
-			if (t.tz < 10) {
-				t.tz++;
-			}
-			gwin->barge_lift_move(optr.get(), t);
-			break;
-		}
+		case rise:    // For flying carpet.
 		case descend: {
-			Tile_coord t = optr->get_tile();
-			if (t.tz > 0) {
+			const Tile_coord before = optr->get_tile();
+			Tile_coord t = before;
+			if (opcode == rise && t.tz < 10) {
+				t.tz++;
+			} else if (opcode == descend && t.tz > 0) {
 				t.tz--;
 			}
 			gwin->barge_lift_move(optr.get(), t);
+			if (optr->as_barge() && t.tz != before.tz && optr->get_tile() == t) {
+				lifted_barge = optr;
+				lifted_position = t;
+			}
 			break;
 		}
 		case frame:    // Set frame.
@@ -701,6 +706,20 @@ int Usecode_script::exec(
 				cout << "Und sched. opcode " << hex << "0x" << setfill('0') << setw(2) << opcode << endl;
 			}
 			break;
+		}
+	}
+	// The same callback that commits the lift knows its queue delay.
+	// A standalone NOP (used by the original carpet landing loop)
+	// contributes one more interval before the next lift. Only retime
+	// the accepted pose; never change 'delay' or the script position.
+	if (!finish) {
+		if (const auto lifted = lifted_barge.lock()) {
+			if (lifted->get_tile() == lifted_position) {
+				const int visual_delay = lift_presentation::duration(
+					delay, gwin->get_std_delay(), i, cnt,
+					[&](int at) { return code->get_elem(at).get_int_value(); });
+				lifted->as_barge()->finalize_lift_presentation(visual_delay);
+			}
 		}
 	}
 	return delay;

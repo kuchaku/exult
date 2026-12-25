@@ -22,6 +22,8 @@
 #ifndef GAMEREND_H
 #define GAMEREND_H 1
 
+#include <vector>
+
 class Game_object;
 
 /*
@@ -32,6 +34,8 @@ class Game_render {
 	int           skip       = 31;    // Set for each render.  We skip
 									  //   painting at or above this.
 	int bbox_palindex = -1;
+	void paint_object_only(Game_object* obj);
+	void paint_sorted_objects(const std::vector<Game_object*>& roots);
 
 public:
 	void paint_terrain_only(int start_chunkx, int start_chunky, int stop_chunkx, int stop_chunky);
@@ -39,13 +43,13 @@ public:
 	int paint_map(int x, int y, int w, int h);
 	// Paint "flat" scenery in a chunk.
 	void paint_chunk_flats(int cx, int cy, int xoff, int yoff);
-	void paint_chunk_flat_rles(int cx, int cy, int xoff, int yoff);
+	void paint_chunk_flat_rles(int cx, int cy, int xoff, int yoff, std::vector<Game_object*>* sorted = nullptr);
 	//              // Paint blackness in a dungeon
 	// void paint_dungeon_black(int cx, int cy, int xoff, int yoff, int
 	// index=0);
 	// Paint objects in given chunk at
 	//   given lift.
-	int paint_chunk_objects(int cx, int cy);
+	int paint_chunk_objects(int cx, int cy, std::vector<Game_object*>* sorted = nullptr);
 	// Paint an obj. after dependencies.
 	void paint_object(Game_object* obj);
 	// Render dungeon blackness

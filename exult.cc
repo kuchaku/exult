@@ -58,6 +58,8 @@
 #include "gamemap.h"
 #include "gamemgr/modmgr.h"
 #include "gamewin.h"
+#include "presentation_clock.h"
+#include "sync_policy.h"
 #include "gump_utils.h"
 #include "ignore_unused_variable_warning.h"
 #include "istring.h"
@@ -226,7 +228,7 @@ Mouse::Avatar_Speed_Factors joy_speed_factor  = Mouse::medium_speed_factor;
 static Uint32               last_speed_cursor = 0;    // When we last updated the mouse cursor
 #if defined _WIN32
 void do_cleanup_output() {
-	cleanup_output("std");
+	cleanup_output("glide06");
 }
 #endif
 
@@ -311,7 +313,7 @@ int main(int argc, char* argv[]) {
 	parameters.declare("--installdata", &arg_installdata);
 	parameters.declare("--installmod", &arg_installmod);
 #if defined _WIN32
-	bool portable = false;
+	bool portable = true; // GLIDE06 SYNC: no shared AppData config or saves
 	parameters.declare("-p", &portable, true);
 #endif
 	// Process the args
@@ -319,10 +321,15 @@ int main(int argc, char* argv[]) {
 	add_system_path("<alt_cfg>", arg_configfile);
 #if defined _WIN32
 	if (portable) {
+		const char* base = SDL_GetBasePath();
+		if (base && U7chdir(base) != 0) {
+			SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "GLIDE06 SYNC", "Cannot open executable directory.", nullptr);
+			return 1;
+		}
 		add_system_path("<HOME>", ".");
 	}
 	setup_program_paths();
-	redirect_output("std");
+	redirect_output("glide06");
 	std::atexit(do_cleanup_output);
 #endif
 
@@ -517,7 +524,14 @@ int exult_main(const char* runpath) {
 	if (!arg_configfile.empty()) {
 		config->read_abs_config_file(arg_configfile);
 	} else {
-		config->read_config_file(USER_CONFIGURATION_FILE);
+		// Reuse existing data/saves but never overwrite GLIDE05's settings.
+#if defined(_WIN32)
+		if (!U7exists("glide06.cfg") && U7exists("glide05.cfg")) {
+			try { U7copy("glide05.cfg", "glide06.cfg"); }
+			catch (const std::exception& e) { cerr << "GLIDE06 config copy: " << e.what() << endl; }
+		}
+#endif
+		config->read_config_file("glide06.cfg");
 	}
 
 #if defined _WIN32
@@ -1327,200 +1341,211 @@ static void Select_for_combo(
  */
 
 static void Handle_events() {
-	uint32 last_repaint = 0;    // For insuring animation repaints.
 	uint32 last_rest    = 0;
 #ifdef DEBUG
 	uint32 last_fps = 0;
 #endif
-	/*
-	 *  Main event loop.
-	 */
-	int last_x = -1;
-	int last_y = -1;
-	// Interpolation duration (ms) for the current smooth-scroll
-	// segment. Captured when the scroll actually changes so the glide always
-	// runs at the speed of the step that produced it.
-	int lerp_mswait = 0;
-	// True once the final catch-up glide has been shortened after the camera
-	// actor stopped (see the stop-skate handling below). Reset on each new
-	// step so it only ever fires once per stop.
-	bool lerp_stop_anchored = false;
+	// Exult's original timed queue remains the authority for gameplay.
+	// The display has its own phase clock; never use std_delay as a
+	// screen refresh interval, nor change it to make the screen smoother.
+	constexpr int fallback_fps = 60;
+	std::unique_ptr<Presentation_clock> fallback_clock; // nonexistent in hardware sync mode
+	Glide_logic_heartbeat game_poll; // independent, bounded 10ms simulation cadence
+	uint64_t last_present_ns = 0, worst_gap_ns = 0, worst_present_ns = 0;
+	uint64_t min_gap_ns = UINT64_MAX, gap_sum_ns = 0, gap_count = 0, long_gaps = 0;
+	uint64_t report_start_ns = SDL_GetTicksNS();
+	unsigned presents = 0, updates = 0, raster_frames = 0, logic_resyncs = 0;
+	uint32_t dxgi_last_present = 0, dxgi_last_refresh = 0;
+	bool have_dxgi_sample = false;
+	uint64_t worst_paint_ns = 0;
+	Mouse::mouse_update = true;
 	while (!quitting_time) {
+		const auto frame_begin = SDL_GetTicksNS();
+		gwin->get_win()->set_game_frame_owned(true);
+		// A 60 Hz swap may return after two game deadlines. Service those
+		// original 10 ms ticks, not one simulation step per display refresh.
+		const auto batch = game_poll.take(frame_begin);
+		if (batch.resynced) ++logic_resyncs;
+		for (unsigned logic_i = 0; logic_i < batch.count && !quitting_time; ++logic_i) {
+			uint32 ticks = static_cast<uint32>(Glide_logic_heartbeat::tick_at(batch, logic_i) / 1000000);
+			// A nested modal loop may have advanced Game::ticks. Never rewind.
+			if (static_cast<int32_t>(ticks - Game::get_ticks()) < 0) continue;
 #ifdef USE_EXULTSTUDIO
-		Server_delay();    // Handle requests.
-#else
-		Delay();    // Wait a fraction of a second.
+			Server_delay();
 #endif
-		// Mouse scale factor
-		// int scale = gwin->get_fastmouse() ? 1 :
-		//              gwin->get_win()->get_scale();
-
-		// NOTE: the cursor layer is deliberately NOT hidden here. Hiding it for
-		// the duration of the frame was a relic of the pre-layer renderer, where
-		// the cursor was blitted into the frame buffer and had to be lifted off
-		// before painting.
-		Mouse::mouse_update = false;
-
-		// Get current time.
-		const uint32 ticks = SDL_GetTicks();
-#if defined(_WIN32) && defined(USE_EXULTSTUDIO)
-		if (ticks - Game::get_ticks() < 10) {
-			// Reducing processor usage with a slight delay.
-			SDL_Delay(10 - (ticks - Game::get_ticks()));
-			continue;
-		}
-#endif
-		Game::set_ticks(ticks);
+			Game::set_ticks(ticks);
+			++updates;
 #ifdef DEBUG
-		if (last_fps == 0 || ticks >= last_fps + 10000) {
-			const double fps = (gwin->blits * 1000.0) / (ticks - last_fps);
-			cerr << "***#ticks = " << ticks - last_fps << ", blits = " << gwin->blits << ", ";
-			cerr << "FPS:  " << fps << endl;
-			last_fps    = ticks;
-			gwin->blits = 0;
-		}
+			if (last_fps == 0 || ticks >= last_fps + 10000) {
+				const double fps = (gwin->blits * 1000.0) / (ticks - last_fps);
+				cerr << "***#ticks = " << ticks - last_fps << ", blits = " << gwin->blits << ", ";
+				cerr << "FPS:  " << fps << endl;
+				last_fps    = ticks;
+				gwin->blits = 0;
+			}
 #endif
 
-		SDL_Event event;
-		while (!quitting_time && SDL_PollEvent(&event)) {
-			Handle_event(event);
-		}
-
-		// Animate unless dormant.
-		if (gwin->have_focus() && !dragging) {
-			gwin->get_tqueue()->activate(ticks);
-		}
-
-		// Moved this out of the animation loop, since we want movement to be
-		// more responsive. Also, if the step delta is only 1 tile,
-		// always check every loop
-		if ((!gwin->is_moving() || gwin->get_step_tile_delta() == 1) && gwin->main_actor_can_act_charmed()) {
-			int       x  = Mouse::mouse()->get_mousex();
-			int       y  = Mouse::mouse()->get_mousey();
-			const int ms = SDL_GetMouseState(nullptr, nullptr);
-			if ((SDL_BUTTON_RMASK & ms) && !right_on_gump) {
-				gwin->start_actor(x, y, Mouse::mouse()->avatar_speed);
-			} else if (ticks > last_rest) {
-				const int resttime = ticks - last_rest;
-				gwin->get_main_actor()->resting(resttime);
-
-				Party_manager* party_man = gwin->get_party_man();
-				const int      cnt       = party_man->get_count();
-				for (int i = 0; i < cnt; i++) {
-					const int party_member = party_man->get_member(i);
-					Actor*    person       = gwin->get_npc(party_member);
-					if (!person) {
-						continue;
-					}
-					person->resting(resttime);
-				}
-				last_rest = ticks;
+			// Input from this physical frame belongs to the latest due logic
+			// tick, not an earlier catch-up tick.
+			if (logic_i + 1 == batch.count) {
+				SDL_Event event;
+				while (!quitting_time && SDL_PollEvent(&event)) Handle_event(event);
+				// A synchronous target/dialog can advance the game's clock.
+				// Do not activate the queue with the pre-dialog timestamp.
+				ticks = Game::get_ticks();
 			}
-		}
 
-		// handle delayed showing of clicked items (wait for possible dblclick)
-		if (show_items_clicked && ticks > show_items_time) {
-			gwin->show_items(show_items_x, show_items_y, false);
-			show_items_clicked = false;
-		}
+			// Animate unless dormant.
+			if (gwin->have_focus() && !dragging) {
+				gwin->get_tqueue()->activate(ticks);
+				ticks = Game::get_ticks(); // A queue callback can be modal, too.
+			}
 
-		if (joy_aim_x != 0 || joy_aim_y != 0) {
-			// Calculate the player speed
-			const int speed = 200 * gwin->get_std_delay() / static_cast<int>(joy_speed_factor);
+			// Moved this out of the animation loop, since we want movement to be
+			// more responsive. Also, if the step delta is only 1 tile,
+			// always check every loop
+			if ((!gwin->is_moving() || gwin->get_step_tile_delta() == 1) && gwin->main_actor_can_act_charmed()) {
+				int       x  = Mouse::mouse()->get_mousex();
+				int       y  = Mouse::mouse()->get_mousey();
+				const int ms = SDL_GetMouseState(nullptr, nullptr);
+				if ((SDL_BUTTON_RMASK & ms) && !right_on_gump) {
+					gwin->start_actor(x, y, Mouse::mouse()->avatar_speed);
+				} else if (ticks > last_rest) {
+					const int resttime = ticks - last_rest;
+					gwin->get_main_actor()->resting(resttime);
 
-			// [re]start moving
-			gwin->start_actor(joy_aim_x, joy_aim_y, speed);
-		}
-
-		// Lerping stuff...
-		const int lerp    = gwin->is_lerping_enabled();
-		bool      didlerp = false;
-
-		// Update gumps every frame (drives auto-repeat for held
-		// slider/spinner arrows).  Must run even when nothing is dirty.
-		if (!gwin->main_actor_dont_move()) {
-			gwin->get_gump_man()->update_gumps();
-		}
-
-		if (lerp) {
-			// Always repaint,
-			Actor*        act   = gwin->get_camera_actor();
-			Barge_object* barge = gwin->get_moving_barge();
-
-			const bool slow_walk = !barge && act && act->get_frame_time() * 2 >= 3 * gwin->get_std_delay();
-
-			// Force a reset if position changed
-			if (last_x != gwin->get_scrolltx() || last_y != gwin->get_scrollty()) {
-				// printf ("%i: %i -> %i, %i -> %i\n", ticks, last_x,
-				// gwin->get_scrolltx(), last_y, gwin->get_scrollty());
-				gwin->lerp_reset();
-				last_repaint = ticks;
-				// A real step happened, so any pending stop-glide shortening no
-				// longer applies; allow it to fire again once we next stop.
-				lerp_stop_anchored = false;
-				const int ft       = (barge && barge->contains(gwin->get_main_actor())) ? barge->get_frame_time()
-																						: (act ? act->get_frame_time() : 0);
-				if (ft > 0) {
-					lerp_mswait = (ft * lerp) / 100;
+					Party_manager* party_man = gwin->get_party_man();
+					const int      cnt       = party_man->get_count();
+					for (int i = 0; i < cnt; i++) {
+						const int party_member = party_man->get_member(i);
+						Actor*    person       = gwin->get_npc(party_member);
+						if (!person) {
+							continue;
+						}
+						person->resting(resttime);
+					}
+					last_rest = ticks;
 				}
 			}
-			last_x = gwin->get_scrolltx();
-			last_y = gwin->get_scrollty();
 
-			int mswait = lerp_mswait;
-			if (mswait <= 0) {
-				mswait = (gwin->get_std_delay() * lerp) / 100;
+			// handle delayed showing of clicked items (wait for possible dblclick)
+			if (show_items_clicked && ticks > show_items_time) {
+				gwin->show_items(show_items_x, show_items_y, false);
+				show_items_clicked = false;
 			}
 
-			// Shorten the final catch-up glide once the camera actor has
-			// stopped.
-			if (!lerp_stop_anchored && lerp_mswait > 0 && !gwin->is_moving()) {
-				const int stopwait = (gwin->get_std_delay() * lerp) / 100;
-				if (stopwait > 0 && stopwait < mswait) {
-					int factor = ((ticks - last_repaint) * 0x10000) / mswait;
-					if (factor < 0) {
-						factor = 0;
-					}
-					if (factor > 0x10000) {
-						factor = 0x10000;
-					}
-					// Pick last_repaint so the factor is unchanged right now but
-					// advances at the faster (stopwait) rate from here on.
-					last_repaint = ticks - (factor * stopwait) / 0x10000;
-					lerp_mswait  = stopwait;
-					mswait       = stopwait;
+			if (joy_aim_x != 0 || joy_aim_y != 0) {
+				// Calculate the player speed
+				const int speed = 200 * gwin->get_std_delay() / static_cast<int>(joy_speed_factor);
+
+				// [re]start moving
+				gwin->start_actor(joy_aim_x, joy_aim_y, speed);
+			}
+
+			// Update gumps every frame (drives auto-repeat for held sliders).
+			if (!gwin->main_actor_dont_move()) {
+				gwin->get_gump_man()->update_gumps();
+			}
+
+			// Observe committed camera movement at the simulation timestamp,
+			// not at the next screen refresh (which may arrive much later).
+			gwin->capture_visual_camera(ticks);
+			// Palette and cursor shape updates remain on the game side.
+			if (last_speed_cursor + 100 < SDL_GetTicks() && !dragging) {
+				last_speed_cursor = SDL_GetTicks();
+				Mouse::mouse()->set_speed_cursor();
+				Mouse::mouse_update = true;
+			}
+			gwin->rotatecolours();
+		}
+		if (quitting_time) {
+			gwin->get_win()->set_game_frame_owned(false);
+			break;
+		}
+
+		const auto now = SDL_GetTicksNS();
+		const bool synchronized = gwin->get_win()->hardware_display_sync();
+		if (synchronized) fallback_clock.reset();
+		else if (!fallback_clock) fallback_clock = std::make_unique<Presentation_clock>(fallback_fps);
+		// No software render deadline or second sleep when synced. DXGI's
+		// positive swap interval and latency-one queue own the cadence.
+		if (synchronized || fallback_clock->due(now)) {
+			// Sample the *render* clock after gameplay, using one timestamp
+			// for both actors and the camera. No simulation step is forced.
+			// Sample once immediately after the prior swap, before logic cost
+			// can jitter visual timing. All accepted movements use this same
+			// monotonic timestamp, not an extrapolated cursor or game step.
+			const uint32 render_ticks = glide_not_before(
+					static_cast<uint32>((synchronized ? frame_begin : now) / 1000000), Game::get_ticks());
+			const auto paint_begin = SDL_GetTicksNS();
+			if (gwin->paint_visual_motion(render_ticks)) ++raster_frames;
+			else if (gwin->is_dirty()) gwin->paint_dirty();
+			worst_paint_ns = std::max(worst_paint_ns, SDL_GetTicksNS() - paint_begin);
+			SDL_PumpEvents(); // latest desktop mouse, independent of game pixels
+			Mouse::mouse()->show();
+			const auto present_begin = SDL_GetTicksNS();
+			// Reuse the uploaded world when only the pointer/layers changed.
+			const bool presented = gwin->present_game_frame();
+			Mouse::mouse_update = false;
+			const auto present_end = SDL_GetTicksNS();
+			if (!presented && synchronized) SDL_Delay(1); // fault recovery only
+			if (presented) {
+				++presents;
+				if (last_present_ns) {
+					const auto gap = present_end - last_present_ns;
+					worst_gap_ns = std::max(worst_gap_ns, gap);
+					min_gap_ns = std::min(min_gap_ns, gap);
+					gap_sum_ns += gap; ++gap_count;
+					const double hz = gwin->get_win()->sync_target_hz();
+					if (hz > 0 && gap > 1.5e9 / hz) ++long_gaps;
 				}
-				lerp_stop_anchored = true;
+				last_present_ns = present_end;
+				worst_present_ns = std::max(worst_present_ns, present_end - present_begin);
 			}
+			if (present_end - report_start_ns >= 5000000000ULL) {
+				const double secs = (present_end - report_start_ns) / 1.e9;
+				cout << "GLIDE06 pacing: mode=" << (synchronized ? "hardware-vsync" : "software-fallback")
+					 << " target=" << gwin->get_win()->sync_target_hz()
+					 << " interval=" << gwin->get_win()->sync_interval()
+					 << " submitted/s=" << presents / secs << " queue polls/s=" << updates / secs
+					 << " logic resyncs=" << logic_resyncs
+					 << " min/mean/max gap ms=" << (gap_count ? min_gap_ns/1.e6 : 0)
+					 << "/" << (gap_count ? gap_sum_ns/double(gap_count)/1.e6 : 0)
+					 << "/" << worst_gap_ns/1.e6 << " long gaps=" << long_gaps
+					 << " worst present ms=" << worst_present_ns / 1.e6
+					 << " worst paint ms=" << worst_paint_ns / 1.e6
+					 << " full world renders/s=" << raster_frames / secs
+					 << " game delay ms=" << gwin->get_std_delay() << endl;
+				// Driver-provided flip statistics if available; these are
+				// diagnostic only, never another pacing authority.
+				uint32_t dp = 0, dr = 0;
+				if (synchronized && gwin->get_win()->display_sync_statistics(dp, dr)) {
+					cout << "GLIDE06 DXGI: displayed present count=" << dp << " refresh count=" << dr;
+					if (have_dxgi_sample && dp >= dxgi_last_present && dr >= dxgi_last_refresh)
+						cout << " present count delta/s=" << (dp-dxgi_last_present)/secs
+							 << " refresh count delta/s=" << (dr-dxgi_last_refresh)/secs;
+					cout << endl;
+					dxgi_last_present = dp; dxgi_last_refresh = dr; have_dxgi_sample = true;
+				} else {
+					have_dxgi_sample = false;
+					if (synchronized) cout << "GLIDE06 DXGI: flip statistics unavailable/disjoint" << endl;
+				}
+				report_start_ns = present_end;
+				presents = updates = raster_frames = logic_resyncs = 0;
+				worst_gap_ns = worst_present_ns = worst_paint_ns = 0;
+				min_gap_ns = UINT64_MAX; gap_sum_ns = gap_count = long_gaps = 0;
+				gwin->get_win()->refresh_display_sync(); // detect display changes even if OS skipped event
+			}
+		}
+		gwin->get_win()->set_game_frame_owned(false);
+		// Hardware VSync is the sole wait in sync mode. Only the explicit
+		// unsynced fallback uses GLIDE05's software scheduling.
+		if (fallback_clock && !gwin->get_win()->hardware_display_sync()) {
+			const auto next = std::min(game_poll.next_deadline(), fallback_clock->next_deadline());
+			const auto idle_now = SDL_GetTicksNS();
+			if (next > idle_now) SDL_DelayPrecise(next - idle_now);
+		}
 
-			// Is lerping (smooth scrolling) enabled
-			if (mswait && ticks < (last_repaint + mswait * 2)) {
-				// Slow walk doesn't use smooth scrolling.
-				const int factor = slow_walk ? 0x10000 : ((ticks - last_repaint) * 0x10000) / mswait;
-				gwin->paint_lerped(factor);
-				didlerp = true;
-			}
-		}
-		if (!lerp || !didlerp) {       // No lerping
-			if (gwin->is_dirty()) {    // Note the ending else in the above #if!
-				gwin->paint_dirty();
-			}
-			// Reset it for lerping.
-			last_x = last_y = -1;
-		}
-		// update mousecursor appearance if needed
-		if (last_speed_cursor + 100 < SDL_GetTicks() && !dragging) {
-			last_speed_cursor = SDL_GetTicks();
-			Mouse::mouse()->set_speed_cursor();
-			Mouse::mouse_update = true;
-		}
-		Mouse::mouse()->show();    // Re-display mouse.
-		gwin->rotatecolours();
-
-		if (!gwin->show() &&          // Blit to screen if necessary.
-			Mouse::mouse_update) {    // If not, did mouse change?
-			Mouse::mouse()->blit_dirty();
-		}
 	}
 }
 
@@ -1968,6 +1993,10 @@ static void Handle_event(SDL_Event& event) {
 			}
 			last_b3_click = curtime;
 		} else if (event.button.button == 1) {
+			// Original UI callbacks may paint/show synchronously before
+			// blocking (spellbooks, containers, prompts, conversations).
+			// Restore that contract only during the explicit click action.
+			Image_window::Immediate_presentation immediate(gwin->get_win());
 			const uint32 curtime       = SDL_GetTicks();
 			bool         click_handled = false;
 			if (dragging) {
@@ -2086,6 +2115,7 @@ static void Handle_event(SDL_Event& event) {
 		int   y;
 		float fx, fy;
 		SDL_GetMouseState(&fx, &fy);
+		SDL_RenderCoordinatesFromWindow(renderer, fx, fy, &fx, &fy);
 		x = int(fx);
 		y = int(fy);
 		gwin->get_win()->screen_to_game(x, y, gwin->get_fastmouse(), x, y);
@@ -2093,8 +2123,13 @@ static void Handle_event(SDL_Event& event) {
 		gwin->set_painted();
 		break;
 	}
+	case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+	case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:
+		gwin->get_win()->refresh_display_sync();
+		break;
 	case SDL_EVENT_WINDOW_FOCUS_GAINED:
 		gwin->get_focus();
+		gwin->get_win()->refresh_display_sync();
 		break;
 	case SDL_EVENT_WINDOW_FOCUS_LOST:
 		gwin->lose_focus();
@@ -2335,6 +2370,7 @@ static bool Get_click(
 		bool  drag_ok,         // Okay to drag/close while here.
 		bool  rotate_colors    // If the palette colors should rotate.
 ) {
+	Image_window::Immediate_presentation immediate(gwin->get_win());
 	dragging               = false;    // Init.
 	uint32 last_rotate     = 0;
 	g_waiting_for_click    = true;
@@ -2497,6 +2533,7 @@ bool Get_click(
 		Paintable*          paint,           // Paint this over everything else.
 		bool                rotate_colors    // If the palette colors should rotate.
 ) {
+	Image_window::Immediate_presentation immediate(gwin->get_win());
 	if (chr) {
 		*chr = 0;    // Init.
 	}
@@ -2504,15 +2541,26 @@ bool Get_click(
 	if (shape != Mouse::dontchange) {
 		Mouse::mouse()->set_shape(shape);
 	}
+	if (shape == Mouse::greenselect) {
+		// Freeze the target view at committed tiles, not a previous
+		// presentation snapshot. The target and its visible pixels agree.
+		gwin->paint();
+		cout << "GLIDE06 TARGET: enter" << endl;
+	}
 	if (paint) {
 		paint->paint();
 	}
 	Mouse::mouse()->show();
 	gwin->show(true);    // Want to see new mouse.
+	Game::set_ticks(static_cast<uint32>(SDL_GetTicks()));
 	gwin->get_tqueue()->pause(Game::get_ticks());
 	const bool ret = Get_click(x, y, chr, drag_ok, rotate_colors);
+	Game::set_ticks(static_cast<uint32>(SDL_GetTicks()));
 	gwin->get_tqueue()->resume(Game::get_ticks());
 	Mouse::mouse()->set_shape(saveshape);
+	if (shape == Mouse::greenselect) {
+		cout << "GLIDE06 TARGET: " << (ret ? "selected" : "cancelled") << endl;
+	}
 	return ret;
 }
 
@@ -2526,6 +2574,7 @@ void Wait_for_arrival(
 		const Tile_coord& dest,       // Where he's going.
 		long              maxticks    // Max. # msecs. to wait, or 0.
 ) {
+	Image_window::Immediate_presentation immediate(gwin->get_win());
 	// Mouse scale factor
 	int mx;
 	int my;
@@ -2615,6 +2664,7 @@ static void Shift_wizards_eye(int mx, int my) {
 
 void Wizard_eye(long msecs    // Length of time in milliseconds.
 ) {
+	Image_window::Immediate_presentation immediate(gwin->get_win());
 	// Center of screen.
 	const int cx = gwin->get_width() / 2;
 	const int cy = gwin->get_height() / 2;
@@ -3240,6 +3290,33 @@ void setup_video(
 			fill_scaler = Image_window::bilinear;
 		}
 	}
+	// GLIDE06 uses one presentation raster in every layout. Legacy
+	// edge-reconstruction scalers are not part of this raster pipeline.
+	scaleval = std::clamp(scaleval, 1, 16);
+	resx = std::clamp(resx, 320, 16384);
+	resy = std::clamp(resy, 180, 16384);
+	if (gw <= 0 || gh <= 0) gw = gh = 0;
+	else { gw = std::clamp(gw, 320, 1280); gh = std::clamp(gh, 200, 960); }
+	if (scaler != Image_window::bilinear) scaler = Image_window::point;
+	if (fill_scaler == Image_window::SDLScaler) fill_scaler = Image_window::bilinear;
+	if (fill_scaler != Image_window::bilinear) fill_scaler = Image_window::point;
+	// The old GLIDE06 called its hardwired 8:5 letterbox "Fill". Migrate
+	// that saved default once to actual Fit, preserving the old proportions.
+	bool layout_v2 = false;
+	config->value("config/video/glide_layout_v2", layout_v2, false);
+	if (!layout_v2 && video_init) {
+		if (fillmode == Image_window::Fill) fillmode = Image_window::Fit;
+		std::string window_fill;
+		config->value("config/video/window/fill_mode", window_fill, "Fit");
+		if (Image_window::string_to_fillmode(window_fill.c_str()) == Image_window::Fill)
+			config->set("config/video/window/fill_mode", "Fit", false);
+		config->set("config/video/glide_layout_v2", "yes", false);
+		if (fullscreen) {
+			const auto* desktop = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay());
+			if (desktop) { resx = desktop->w; resy = desktop->h; }
+		}
+	}
+
 	if (set_config) {
 		scalerName     = Image_window::get_name_for_scaler(scaler);
 		fillScalerName = Image_window::get_name_for_scaler(fill_scaler);

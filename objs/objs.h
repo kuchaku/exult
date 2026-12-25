@@ -32,6 +32,7 @@
 #include "span.h"
 #include "tiles.h"
 #include "tqueue.h"
+#include "visual_motion.h"
 
 #include <memory>
 #include <set>
@@ -86,6 +87,11 @@ protected:
 	int           get_cyi() const;
 
 private:
+	// Static objects allocate no motion state. All moving objects use
+	// the same presentation-only component, including actors and barges.
+	std::unique_ptr<Visual_motion> visual_motion;
+	bool visual_transport = false;
+	int visual_move_interval = 0;
 	Game_object_shared next;    // ->next in chunk list or container.
 	Game_object*       prev;
 
@@ -216,6 +222,14 @@ public:
 
 	// Get direction (NPC) is facing.
 	int get_dir_facing() const;
+	// Presentation-only accepted motion. Never consulted by gameplay.
+	const Visual_motion* get_visual_motion() const { return visual_motion.get(); }
+	void clear_visual_motion() { if (visual_motion) visual_motion->reset(); }
+	void set_visual_transport(bool on) { visual_transport = on; }
+	void set_visual_move_interval(int ms) { visual_move_interval = ms; }
+	void record_visual_step(const Tile_coord& before, int delay, std::uint32_t now, bool walking = false);
+	void finalize_visual_step(std::uint32_t now, int delay);
+
 	// Move to new abs. location.
 	virtual void move(int newtx, int newty, int newlift, int newmap = -1);
 

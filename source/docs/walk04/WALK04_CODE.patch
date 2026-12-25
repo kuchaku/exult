@@ -1,0 +1,520 @@
+--- a/actors.cc
++++ b/actors.cc
+@@ -48,7 +48,7 @@
+ #include "frameseq.h"
+ #include "frflags.h"
+ #include "game.h"
+-#include "formation_follow_distance.h"
++#include "formation_walk.h"
+ #include "gameclk.h"
+ #include "gamemap.h"
+ #include "gamewin.h"
+@@ -1429,6 +1429,7 @@
+ 	if (Actor::is_dead() || !can_act()) {
+ 		return;    // Not when dead, paralyzed, or asleep.
+ 	}
++	if (follow_formation_slot(this, leader)) return;
+ 	int              delay = 0;
+ 	int              dist;    // How close to aim for.
+ 	const Tile_coord leaderpos = leader->get_tile();
+@@ -1436,11 +1437,7 @@
+ 	Tile_coord       goal;
+ 	if (leader->is_moving()) {    // Figure where to aim.
+ 		// Aim for leader's dest.
+-		// Formation rows are [0,1], [2,3,4], [5,6,7]. The generic
+-		// three-at-a-time distance is off by one at IDs 2 and 5.
+-		// That can start an independent catch-up action while those
+-		// members are already standing in their proper formation slots.
+-		dist    = formation_follow_distance(party_id, gwin->walk_in_formation);
++		dist = 2 + party_id / 3; // Original non-formation / offscreen recovery.
+ 		goal    = leader->get_dest();
+ 		goal.tx = Approach(pos.tx, goal.tx, dist);
+ 		goal.ty = Approach(pos.ty, goal.ty, dist);
+@@ -1485,7 +1482,7 @@
+ 		}
+ 	}
+ 	if (goaldist - leaderdist >= 5) {
+-		speed -= 20;    // Speed up if too far.
++		speed = std::max(1, speed - 20);    // Original boost, with a positive queue delay.
+ 	}
+ 	// Get window rect. in tiles.
+ 	const TileRect wrect     = gwin->get_win_tile_rect();
+--- a/party.cc
++++ b/party.cc
+@@ -32,6 +32,12 @@
+ #include "dir.h"
+ #include "exult.h"
+ #include "frameseq.h"
++#include "formation_walk.h"
++#include "game.h"
++#include "actions.h"
++#include "Astar.h"
++#include "formation_geometry.h"
++#include <algorithm>
+ #include "gamewin.h"
+ #include "ignore_unused_variable_warning.h"
+ #include "schedule.h"
+@@ -240,57 +246,98 @@
+  *            2 3 4
+  *           7 5 6 8
+  */
+-static const int followers[EXULT_PARTY_MAX + 1][2] = {
+-		{ 0,  1}, // These follow Avatar (ID = -1).
+-		{ 2,  3}, // Follow 0.
+-		{-1,  4}, // Follow 1.
+-		{ 7, -1}, // Follow 2.
+-		{ 5,  6}, // Follow 3.
+-		{-1,  8}, // Follow 4.
+-		{-1, -1},
+-        {-1, -1},
+-        {-1, -1}
+-};
+-
+-/*
+- *  Offsets for the follower, depending on direction (0-3, with
+- *  0 = North, 1 = East, 2 = South, 3 = West).
+- */
+-static const int left_offsets[4][2] = {
+-		// Follower is behind and to left.
+-		{-2,  2}, // North.
+-		{-2, -2}, // East.
+-		{ 2, -2}, // South.
+-		{ 2,  2}
+-};     // West.
+-static const int right_offsets[4][2] = {
+-		// Follower is behind and to right.
+-		{ 2,  2}, // North.
+-		{-2,  2}, // East.
+-		{-2, -2}, // South.
+-		{ 2, -2}
+-};    // West.
+-
+ /*
+  *  This should be called each time the Avatar takes a step while under
+  *  control of the user.
+  */
+ 
++using formation_geometry::followers;
++using formation_geometry::left_offsets;
++using formation_geometry::right_offsets;
++
++// Native A* action with a type that identifies ONLY our slot recovery.
++// No change to any other NPC's action or the timed queue.
++class Formation_recovery_action final : public Path_walking_actor_action {
++public:
++	Formation_recovery_action() : Path_walking_actor_action(new Astar(), 0) {}
++};
++
++static bool Formation_available(Actor* npc) {
++	return npc && npc->can_act() && !npc->is_dead() && !npc->in_usecode_control()
++		&& npc->get_schedule_type() != Schedule::combat
++		&& npc->get_schedule_type() != Schedule::wait
++		&& npc->get_schedule_type() != Schedule::loiter;
++}
++
++// Resolve the same compact formation slots as the direct-step traversal.
++// Queued actors retain their place; a catch-up action must not reshuffle the tree.
++bool follow_formation_slot(Actor* npc, const Actor* avatar, bool blocked) {
++	auto* win = Game_window::get_instance();
++	if (!win->walk_in_formation || win->in_combat() || win->get_moving_barge()
++		|| avatar != win->get_main_actor() || !avatar->is_moving() || avatar->in_usecode_control()
++		|| npc->get_party_id() < 0 || npc->get_schedule_type() != Schedule::follow_avatar
++		|| !Formation_available(npc) || !npc->get_map() || npc->get_map() != avatar->get_map()) return false;
++	// Preserve stock offscreen recovery for genuinely separated party members.
++	const auto screen = win->get_win_tile_rect();
++	if (avatar->distance(npc) > screen.w + screen.w / 2) return false;
++	int slot = -1, count = 0;
++	Actor* roster[EXULT_PARTY_MAX] = {};
++	for (int i = 0; i < win->get_party_man()->get_count(); ++i) {
++		auto* member = win->get_party_man()->get_actor(i);
++		if (!Formation_available(member) || member->get_map() != avatar->get_map()) continue;
++		if (member == npc) slot = count;
++		roster[count++] = member;
++	}
++	if (slot < 0) return false;
++	// Use the ORIGINAL formation tree and offsets, facing the Avatar's actual
++	// committed direction, not the distant mouse destination.
++	const auto goal = formation_geometry::goal(avatar->get_tile(), avatar->get_dir_facing(), slot, count);
++	// Native direct formation steps own nearby movement. Retarget only our own
++	// recovery action, never other scheduled or scripted actions.
++	const int dist = npc->get_tile().distance(goal);
++	auto* current = dynamic_cast<Formation_recovery_action*>(npc->get_action());
++	if (npc->get_action() && !current) return true;
++	if (current) {
++		if (dist <= 2) {
++			npc->stop();
++			npc->set_action(nullptr);
++			return true;
++		}
++		if (npc->get_dest().distance(goal) <= 2) return true;
++	} else {
++		const int parent_id = formation_geometry::parent_slot(slot);
++		const Actor* parent = parent_id < 0 ? avatar : roster[parent_id];
++		// During turns the original triangle bends behind its actual parent.
++		// Do not start catch-up solely because the ideal straight triangle
++		// has rotated away from an otherwise correctly following member.
++		if (blocked ? dist <= 1 : parent->distance(npc) <= 4) return true;
++	}
++	auto next = std::make_unique<Formation_recovery_action>();
++	if (next->walk_to_tile(npc, npc->get_tile(), goal, 1)) {
++		npc->set_action(next.release());
++		const int delay = formation_geometry::recovery_delay(avatar->get_frame_time());
++		// A new recovery gets its own normal positive deadline. A retarget
++		// preserves the already scheduled native callback.
++		npc->start(delay, current ? 0 : delay);
++	} else if (current) { // Old target is obsolete; don't continue away from formation.
++		npc->stop();
++		npc->set_action(nullptr);
++		return !blocked;
++	} else {
++		// Real obstacle: the original blocked schedule may try another
++		// accessible spot / offscreen recovery after native A* fails.
++		return !blocked;
++	}
++	return true;
++}
++
+ void Party_manager::get_followers(int dir    // Direction (0-7) Avatar just stepped.
+ ) {
+-	validcnt = 0;    // Get party members to control.
++	validcnt = 0;
+ 	for (size_t i = 0; i < party_count; i++) {
+ 		Actor* npc = gwin->get_npc(party[i]);
+-		if (!npc || npc->get_flag(Obj_flags::asleep) || npc->get_flag(Obj_flags::paralyzed) || npc->is_dead()) {
+-			continue;    // Not available.
+-		}
+-		const int sched = npc->get_schedule_type();
+-		// Skip if in combat or set to 'wait'.
+-		if (sched != Schedule::combat && sched != Schedule::wait &&
+-			// Loiter added for SI.
+-			sched != Schedule::loiter && !npc->in_queue()) {    // Already walking?
++		if (Formation_available(npc) && npc->get_map() == gwin->get_main_actor()->get_map())
+ 			valid[validcnt++] = npc;
+-		}
+ 	}
+ 	if (validcnt) {
+ 		move_followers(gwin->get_main_actor(), -1, dir);
+@@ -307,8 +354,7 @@
+ 		int    vindex,    // Index within 'valid'.
+ 		int    dir        // Direction (0-7) he stepped in.
+ ) const {
+-	ignore_unused_variable_warning(vindex);
+-	const int        id   = npc->get_party_id();    // (-1 if Avatar).
++	const int id = vindex; // Both the table and valid[] use the same compact slot.
+ 	const Tile_coord pos  = npc->get_tile();
+ 	const int        lnum = followers[1 + id][0];
+ 	const int        rnum = followers[1 + id][1];
+@@ -322,10 +368,12 @@
+ 	int       rdir = -1;
+ 	// Have each take a step.
+ 	if (lnpc) {
+-		ldir = step(lnpc, npc, dir, pos + Tile_coord(left_offsets[dir4][0], left_offsets[dir4][1], 0));
++		if (dynamic_cast<Formation_recovery_action*>(lnpc->get_action()) || npc->distance(lnpc) > 4) follow_formation_slot(lnpc,gwin->get_main_actor());
++		ldir = lnpc->in_queue() || lnpc->get_action() ? dir : step(lnpc, npc, dir, pos + Tile_coord(left_offsets[dir4][0], left_offsets[dir4][1], 0));
+ 	}
+ 	if (rnpc) {
+-		rdir = step(rnpc, npc, dir, pos + Tile_coord(right_offsets[dir4][0], right_offsets[dir4][1], 0));
++		if (dynamic_cast<Formation_recovery_action*>(rnpc->get_action()) || npc->distance(rnpc) > 4) follow_formation_slot(rnpc,gwin->get_main_actor());
++		rdir = rnpc->in_queue() || rnpc->get_action() ? dir : step(rnpc, npc, dir, pos + Tile_coord(right_offsets[dir4][0], right_offsets[dir4][1], 0));
+ 	}
+ 	if (ldir >= 0 && !lnpc->is_dead()) {
+ 		move_followers(lnpc, lnum, ldir);
+@@ -346,19 +394,7 @@
+ 		int               dir      // Dir. party is moving (0-7).
+ ) {
+ 	ignore_unused_variable_warning(dir);
+-	int dx = dest.tx - pos.tx;
+-	int dy = dest.ty - pos.ty;
+-	if (dx < -1) {
+-		dx = -1;    // Limit to 1 tile.
+-	} else if (dx > 1) {
+-		dx = 1;
+-	}
+-	if (dy < -1) {
+-		dy = -1;
+-	} else if (dy > 1) {
+-		dy = 1;
+-	}
+-	return pos + Tile_coord(dx, dy, 0);
++	return formation_geometry::step_tile(pos,dest);
+ }
+ 
+ /*
+@@ -449,7 +485,7 @@
+ 		if (find_blocking) {
+ 			// Find member we can swap with.
+ 			*find_blocking = Find_member_blocking(to, 1 + npc->get_party_id());
+-			if (!*find_blocking) {
++			if (!*find_blocking || (*find_blocking)->in_queue() || (*find_blocking)->get_action() || !Formation_available(*find_blocking)) {
+ 				return max_cost;
+ 			}
+ 			to.tz = (*find_blocking)->get_lift();
+@@ -518,6 +554,9 @@
+ 	npc->change_frame(frame);    // Appear to take a step.
+ 	npc->move(best);
+ 	best_in_way->move(pos);
++	const int speed = std::max(1,Game_window::get_instance()->get_main_actor()->get_frame_time());
++	npc->record_visual_step(pos,speed,Game::get_ticks(),true);
++	best_in_way->record_visual_step(best,speed,Game::get_ticks(),true);
+ 	return true;
+ }
+ 
+@@ -583,8 +622,13 @@
+ 		// Failed to take a step.
+ 		cout << npc->get_name() << " failed to take a step" << endl;
+ 		frames->decrement(step_index);
++		if (!npc->is_dead()) follow_formation_slot(npc,gwin->get_main_actor(),true);
+ 		return dir;
+ 	}
++	// Formation steps occur inside the Avatar callback, not an NPC callback.
++	// The visual segment must have the same interval as that callback.
++	const int speed = gwin->get_main_actor()->get_frame_time();
++	npc->finalize_visual_step(Game::get_ticks(), speed > 0 ? speed : gwin->get_std_delay());
+ 	return Get_dir_from(npc, pos);
+ }
+ 
+--- a/schedule.cc
++++ b/schedule.cc
+@@ -52,6 +52,7 @@
+ #include "path.h"
+ #include "paths.h"
+ #include "schedule.h"
++#include "formation_walk.h"
+ #include "span.h"
+ #include "ucmachine.h"
+ #include "ucsched.h"
+@@ -781,6 +782,10 @@
+ 		return;
+ 	}
+ 	const uint32 curtime = SDL_GetTicks();    // Want the REAL time here.
++	if (is_blocked && curtime >= next_path_time && follow_formation_slot(npc, av, true)) {
++		next_path_time = curtime + 1000;
++		return;
++	}
+ 	if (!is_blocked) {                        // Not blocked?
+ 		npc->follow(av);                      // Then continue following.
+ 		return;
+--- a/gamewin.cc
++++ b/gamewin.cc
+@@ -1924,6 +1924,7 @@
+ 		}
+ 	} else {
+ 		Refresh_manual_walk_callback(main_actor, tqueue, speed, previous_speed);
++		if (walk_in_formation && main_actor->get_action()) main_actor->get_action()->set_get_party(true);
+ 		if (touch_pathfind) {
+ 			get_effects()->add_effect(std::make_unique<Sprites_effect>(18, dest, 0, 0, 0, 0));
+ 		}
+--- a/gamerend.cc
++++ b/gamerend.cc
+@@ -24,6 +24,9 @@
+ #endif
+ 
+ #include "gamerend.h"
++#include "formation_depth.h"
++#include "party.h"
++#include "schedule.h"
+ 
+ #include "Gump.h"
+ #include "Gump_manager.h"
+@@ -194,6 +197,42 @@
+  *  Output: # light-sources found.
+  */
+ 
++// A per-render graph, never written into the world's logical dependencies.
++// Keep a scoped pointer because the renderer's existing recursive entry
++// points do not carry a paint context.
++static thread_local const Formation_depth<Game_object>* active_formation_depth = nullptr;
++struct Formation_depth_scope {
++	Formation_depth<Game_object> graph;
++	const Formation_depth<Game_object>* previous = active_formation_depth;
++	explicit Formation_depth_scope(Game_window* win) {
++		active_formation_depth = &graph;
++		if (!win->walk_in_formation || win->in_combat() || win->get_moving_barge()
++			|| !win->get_main_actor() || !walk03::runtime().settings.enabled) return;
++		std::vector<std::pair<Actor*,TileRect>> members;
++		for (int i = -1; i < win->get_party_man()->get_count(); ++i) {
++			auto* actor = win->get_party_man()->get_actor(i);
++			if (!actor || actor->get_map() != win->get_map() || actor->is_dead()
++				|| actor->get_flag(Obj_flags::asleep) || (actor->get_framenum() & 15) > 2
++				|| actor->get_lift() >= win->get_render_skip_lift()) continue;
++			if (i >= 0 && actor->get_schedule_type() != Schedule::follow_avatar) continue;
++			auto* shape = actor->get_shape();
++			if (!shape) continue;
++			int x,y;
++			win->get_shape_location(actor,x,y); // Actual sampled visual position.
++			members.emplace_back(actor,win->get_shape_rect(shape,x,y).enlarge(2));
++		}
++		for (size_t i = 0; i < members.size(); ++i) {
++			for (size_t j = i+1; j < members.size(); ++j) {
++				const auto& [front,fr] = members[i];
++				const auto& [back,br] = members[j];
++				if (front->get_lift() == back->get_lift() && fr.intersects(br))
++					graph.add(front,back);
++			}
++		}
++	}
++	~Formation_depth_scope() { active_formation_depth = previous; }
++};
++
+ int Game_render::paint_map(
+ 		int x, int y, int w, int h    // Rectangle to cover.
+ ) {
+@@ -201,6 +240,7 @@
+ 	Game_map*      map  = gwin->map;
+ 	Shape_manager* sman = gwin->shape_man;
+ 	render_seq++;    // Increment sequence #.
++	Formation_depth_scope formation_depth(gwin);
+ 	gwin->painted = true;
+ 
+ 	const int scrolltx      = gwin->get_render_scrolltx();
+@@ -662,10 +702,14 @@
+ 	obj->render_seq                          = render_seq;
+ 	const Game_object::Game_object_set& deps = obj->get_dependencies();
+ 	for (auto* dep : deps) {
+-		if (dep && dep->render_seq != render_seq) {
++		if (dep && dep->render_seq != render_seq &&
++			(!active_formation_depth || !active_formation_depth->suppressed(obj,dep))) {
+ 			paint_object(dep);
+ 		}
+ 	}
++	if (active_formation_depth) active_formation_depth->before(obj,[&](Game_object* dep){
++		if (dep->render_seq != render_seq) paint_object(dep);
++	});
+ 	auto* gwin = Game_window::get_instance();
+ 	gwin->set_visual_raster_phase(obj->get_visual_motion());
+ 	int bbox_x, bbox_y;
+--- /dev/null
++++ b/formation_walk.h
+@@ -0,0 +1,7 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#ifndef EXULT_FORMATION_WALK_H
++#define EXULT_FORMATION_WALK_H
++class Actor;
++// True when native formation authority has handled this follower.
++bool follow_formation_slot(Actor* npc, const Actor* avatar, bool blocked = false);
++#endif
+--- /dev/null
++++ b/formation_geometry.h
+@@ -0,0 +1,66 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#ifndef EXULT_FORMATION_GEOMETRY_H
++#define EXULT_FORMATION_GEOMETRY_H
++#include "tiles.h"
++#include <algorithm>
++namespace formation_geometry {
++inline constexpr int followers[9][2] = {
++		{ 0,  1}, // These follow Avatar (ID = -1).
++		{ 2,  3}, // Follow 0.
++		{-1,  4}, // Follow 1.
++		{ 7, -1}, // Follow 2.
++		{ 5,  6}, // Follow 3.
++		{-1,  8}, // Follow 4.
++		{-1, -1},
++        {-1, -1},
++        {-1, -1}
++};
++
++/*
++ *  Offsets for the follower, depending on direction (0-3, with
++ *  0 = North, 1 = East, 2 = South, 3 = West).
++ */
++inline constexpr int left_offsets[4][2] = {
++		// Follower is behind and to left.
++		{-2,  2}, // North.
++		{-2, -2}, // East.
++		{ 2, -2}, // South.
++		{ 2,  2}
++};     // West.
++inline constexpr int right_offsets[4][2] = {
++		// Follower is behind and to right.
++		{ 2,  2}, // North.
++		{-2,  2}, // East.
++		{-2, -2}, // South.
++		{ 2, -2}
++};    // West.
++
++inline int parent_slot(int slot) {
++	for(int i=0;i<9;++i) for(int child:followers[i]) if(child==slot) return i-1;
++	return -1;
++}
++inline Tile_coord goal(Tile_coord avatar,int dir,int slot,int count) {
++	Tile_coord goals[9];
++	goals[0]=avatar;
++	for(int i=0;i<=slot;++i) {
++		for(int side=0;side<2;++side) {
++			const int child=followers[i][side];
++			if(child<0 || child>=count) continue;
++			const int* off=side?right_offsets[dir/2]:left_offsets[dir/2];
++			goals[child+1]=goals[i]+Tile_coord(off[0],off[1],0);
++			goals[child+1].fixme();
++		}
++	}
++	return goals[slot+1];
++}
++inline Tile_coord step_tile(Tile_coord pos,Tile_coord dest) {
++	auto next=pos+Tile_coord(std::clamp(Tile_coord::delta(pos.tx,dest.tx),-1,1),
++		std::clamp(Tile_coord::delta(pos.ty,dest.ty),-1,1),0);
++	next.fixme();
++	return next;
++}
++inline int recovery_delay(int leader_delay) {
++	return std::max(1,leader_delay-leader_delay/4);
++}
++}
++#endif
+--- /dev/null
++++ b/formation_depth.h
+@@ -0,0 +1,37 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#ifndef EXULT_FORMATION_DEPTH_H
++#define EXULT_FORMATION_DEPTH_H
++#include <algorithm>
++#include <unordered_set>
++#include <utility>
++#include <vector>
++
++// Temporary, render-only dependency overrides. An edge means "paint second first".
++// Never remove an environmental edge; reject a pair if it would create a new cycle.
++template<class Object> class Formation_depth {
++	using Pair = std::pair<Object*,Object*>;
++	std::vector<Pair> edges;
++	bool reaches(Object* from,Object* to,std::unordered_set<Object*>& seen) const {
++		if (from == to) return true;
++		if (!from || !seen.insert(from).second) return false;
++		for (auto* dep : from->get_dependencies())
++			if (dep && !suppressed(from,dep) && reaches(dep,to,seen)) return true;
++		for (auto [front,back] : edges)
++			if (front == from && reaches(back,to,seen)) return true;
++		return false;
++	}
++public:
++	bool suppressed(Object* from,Object* dep) const {
++		return std::find(edges.begin(),edges.end(),Pair(dep,from)) != edges.end();
++	}
++	bool add(Object* front,Object* back) {
++		edges.emplace_back(front,back);
++		std::unordered_set<Object*> seen;
++		if (reaches(back,front,seen)) { edges.pop_back(); return false; }
++		return true;
++	}
++	template<class F> void before(Object* front,F f) const {
++		for (auto [a,b] : edges) if (a == front) f(b);
++	}
++};
++#endif
+--- a/formation_follow_distance.h
++++ /dev/null
+@@ -1,13 +0,0 @@
+-// GLIDE06: independent follow recovery must agree with the existing
+-// Exult formation's row numbering (2, then 3, then 3 followers).
+-#ifndef EXULT_FORMATION_FOLLOW_DISTANCE_H
+-#define EXULT_FORMATION_FOLLOW_DISTANCE_H
+-
+-constexpr int formation_follow_distance(int party_id, bool formation) {
+-    // In formation the first rear-row member is ID 2, not ID 3.
+-    // The old distance put ID 2 one tile too close to the Avatar.
+-    // Keep traditional non-formation follow behavior unchanged.
+-    return 2 + (formation && party_id >= 0 ? party_id + 1 : party_id) / 3;
+-}
+-
+-#endif

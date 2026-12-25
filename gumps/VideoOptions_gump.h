@@ -46,6 +46,7 @@ private:
 	bool                   share_settings;
 
 	bool                   o_share_settings;
+	int                    o_fullscreen;
 	uint32                 o_resolution;
 	int                    o_scaling;
 	int                    o_scaler;
@@ -125,11 +126,8 @@ public:
 	}
 
 	void toggle_resolution(int state) {
-		if (fullscreen) {
-			resolution = resolutions[state];
-		} else {
-			resolution = win_resolutions[state];
-		}
+		const auto& choices = fullscreen ? resolutions : win_resolutions;
+		if (state >= 0 && size_t(state) < choices.size()) resolution = choices[state];
 	}
 
 	void toggle_scalefx_scaling(int state) {
@@ -142,7 +140,7 @@ public:
 	}
 
 	void toggle_scaler(int state) {
-		scaler = state;
+		scaler = state == 1 ? Image_window::bilinear : Image_window::point;
 		rebuild_dynamic_buttons();
 	}
 
@@ -157,7 +155,7 @@ public:
 	}
 
 	void toggle_game_resolution(int state) {
-		game_resolution = game_resolutions[state];
+		if (state >= 0 && size_t(state) < game_resolutions.size()) game_resolution = game_resolutions[state];
 	}
 
 	void toggle_fill_scaler(int state) {

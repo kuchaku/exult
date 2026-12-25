@@ -60,7 +60,7 @@ class Barge_object : public Container_game_object, public Time_sensitive {
 	int  okay_to_rotate(const Tile_coord& pos);
 	void add_dirty();
 	// Finish up move/rotate operation.
-	void finish_move(Tile_coord* positions, int newmap = -1);
+	void finish_move(Tile_coord* positions, int newmap = -1, bool visual_transport = false);
 
 public:
 	Barge_object(int shapenum, int framenum, unsigned int shapex, unsigned int shapey, unsigned int lft, int xt, int yt, int d)
@@ -137,6 +137,9 @@ public:
 	void handle_event(unsigned long curtime, uintptr udata) override;
 	// Move to new abs. location.
 	void move(int newtx, int newty, int newlift, int newmap = -1) override;
+	// Retiming an accepted, scripted lift affects presentation only.
+	// All gathered parts and riders share the same accepted interval.
+	void finalize_lift_presentation(int delay);
 	// Remove an object.
 	void remove(Game_object* obj) override;
 	// Add an object.

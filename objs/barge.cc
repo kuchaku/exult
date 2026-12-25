@@ -359,7 +359,8 @@ void Barge_object::add_dirty() {
 
 void Barge_object::finish_move(
 		Tile_coord* positions,    // New positions.  Deleted when done.
-		int         newmap        // Map #, or -1 for current.
+		int         newmap,       // Map #, or -1 for current.
+		bool        visual_transport
 ) {
 	set_center();                      // Update center.
 	const int cnt = objects.size();    // We'll move each object.
@@ -368,7 +369,9 @@ void Barge_object::finish_move(
 		if (i < perm_count) {    // Restore us as owner.
 			obj->set_owner(this);
 		}
+		obj->set_visual_transport(visual_transport);
 		obj->move(positions[i], newmap);
+		obj->set_visual_transport(false);
 	}
 	delete[] positions;
 	// Check for scrolling.
@@ -584,7 +587,10 @@ void Barge_object::handle_event(
 		frame_time = 0;
 	} else if (!first_step) {    // But not when just starting.
 		taking_2nd_step = true;
-		if (!path->GetNextStep(tile) || !Barge_object::step(tile)) {
+		// If the path ends after the first step, retain the normal travel
+		// interval. Otherwise held input can immediately restart this
+		// one-tile path at the input polling rate. A collision still stops.
+		if (path->GetNextStep(tile) && !Barge_object::step(tile)) {
 			frame_time = 0;
 		}
 		taking_2nd_step = false;
@@ -614,11 +620,14 @@ void Barge_object::move(int newtx, int newty, int newlift, int newmap) {
 	add_dirty();
 	// Get current location.
 	const Tile_coord old = get_tile();
+	const int oldmap = get_map_num();
 	if (newmap == -1) {
 		newmap = get_map_num();
 	}
 	// Move the barge itself.
+	set_visual_transport(true);
 	Container_game_object::move(newtx, newty, newlift, newmap);
+	set_visual_transport(false);
 	set_center();
 	// Get deltas.
 	const int dx  = newtx - old.tx;
@@ -649,7 +658,39 @@ void Barge_object::move(int newtx, int newty, int newlift, int newmap) {
 			}
 		}
 	}
-	finish_move(positions, newmap);    // Add back & del. positions.
+	const bool glide = oldmap == newmap
+		&& std::abs(SUB_TILE(old.tx, newtx)) <= 2 && std::abs(SUB_TILE(old.ty, newty)) <= 2
+		&& std::abs(dz) <= 1;
+	finish_move(positions, newmap, glide);    // Add back & del. positions.
+	if (glide) {
+		const auto now = Game::get_ticks();
+		const bool vertical_only = !dx && !dy && dz;
+		const int delay = !vertical_only && frame_time > 0 ? frame_time : gwin->get_std_delay();
+		record_visual_step(old, delay, now);
+		for (int j = 0; j < cnt; ++j) {
+			auto* obj = get_object(j);
+			const auto t = obj->get_tile();
+			obj->record_visual_step(Tile_coord((t.tx - dx + c_num_tiles) % c_num_tiles,
+				(t.ty - dy + c_num_tiles) % c_num_tiles, t.tz - dz), delay, now);
+		}
+	} else {
+		clear_visual_motion();
+	}
+}
+
+/*
+ * A lift is committed by the original script and moved by the normal
+ * barge path. Once the script returns, use its actual cadence rather
+ * than the horizontal travel interval. The logical lift, membership,
+ * collision and original queue delays are untouched.
+ */
+void Barge_object::finalize_lift_presentation(int delay) {
+	if (delay <= 0) return;
+	const auto now = Game::get_ticks();
+	finalize_visual_step(now, delay);
+	for (const auto& obj : objects) {
+		obj->finalize_visual_step(now, delay);
+	}
 }
 
 /*

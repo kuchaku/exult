@@ -581,6 +581,7 @@ void Sprites_effect::handle_event(unsigned long curtime, uintptr udata) {
 	// Add deltas.
 	xoff += deltax;
 	yoff += deltay;
+	gwin->record_visual_delta(visual_motion, -deltax, -deltay, curtime, delay);
 	add_dirty(new_frame_num);    // Want to paint new frame.
 	sprite.set_frame(new_frame_num);
 	// Add back to queue for next time.
@@ -592,13 +593,19 @@ void Sprites_effect::handle_event(unsigned long curtime, uintptr udata) {
  */
 
 void Sprites_effect::paint() {
-	if (sprite.get_framenum() >= frames) {
-		return;
-	}
-	const int lp = pos.tz / 2;    // Account for lift.
+	if (sprite.get_framenum() >= frames) return;
+	const auto attached = item.lock();
+	const auto p = attached ? attached->get_tile() : pos;
+	const auto* parent_motion = attached ? attached->get_visual_motion() : nullptr;
+	const auto offset = gwin->sample_visual(&visual_motion);
+	const auto parent = gwin->sample_visual(parent_motion);
+	const int lp = p.tz / 2;
+	gwin->set_visual_raster_phase(&visual_motion, parent_motion);
 	sprite.paint_shape(
-			xoff + (pos.tx - lp - gwin->get_scrolltx()) * c_tilesize - gwin->get_scrolltx_lo(),
-			yoff + (pos.ty - lp - gwin->get_scrollty()) * c_tilesize - gwin->get_scrolltx_lo());
+		xoff + (p.tx - lp - gwin->get_render_scrolltx()) * c_tilesize - gwin->get_scrolltx_lo() + offset.x + parent.x,
+		yoff + (p.ty - lp - gwin->get_render_scrollty()) * c_tilesize - gwin->get_scrollty_lo() + offset.y + parent.y);
+	gwin->set_visual_raster_phase();
+
 }
 
 static inline int get_explosion_shape(int weap, int proj) {
@@ -882,6 +889,7 @@ void Projectile_effect::handle_event(
 		unsigned long curtime,    // Current time of day.
 		uintptr       udata) {
 	const int delay = gwin->get_std_delay() / 2;
+	const auto before = pos;
 	add_dirty();    // Force repaint of old pos.
 	const Weapon_info* winf = ShapeID::get_info(weapon).get_weapon_info();
 	if (winf && winf->get_rotation_speed()) {
@@ -985,6 +993,7 @@ void Projectile_effect::handle_event(
 		auto ownHandle = eman->remove_effect(this);
 		return;
 	}
+	gwin->record_visual_tile_delta(visual_motion, before, pos, curtime, delay);
 	add_dirty();    // Paint new spot/frame.
 	// Add back to queue for next time.
 	gwin->get_tqueue()->add(curtime + delay, this, udata);
@@ -995,13 +1004,15 @@ void Projectile_effect::handle_event(
  */
 
 void Projectile_effect::paint() {
-	if (skip_render) {
-		return;
-	}
+	if (skip_render) return;
 	const int liftpix = pos.tz * c_tilesize / 2;
+	const auto off = gwin->sample_visual(&visual_motion);
+	gwin->set_visual_raster_phase(&visual_motion);
 	sprite.paint_shape(
-			(pos.tx - gwin->get_scrolltx()) * c_tilesize - liftpix - gwin->get_scrolltx_lo(),
-			(pos.ty - gwin->get_scrollty()) * c_tilesize - liftpix - gwin->get_scrollty_lo());
+		(pos.tx - gwin->get_render_scrolltx()) * c_tilesize - liftpix - gwin->get_scrolltx_lo() + off.x,
+		(pos.ty - gwin->get_render_scrollty()) * c_tilesize - liftpix - gwin->get_scrollty_lo() + off.y);
+	gwin->set_visual_raster_phase();
+
 }
 
 /**
@@ -1055,6 +1066,7 @@ inline int Homing_projectile::add_dirty() {
 void Homing_projectile::handle_event(
 		unsigned long curtime,    // Current time of day.
 		uintptr       udata) {
+	const auto before = pos;
 	const int width = add_dirty();    // Repaint old area.
 
 	if ((target && !target->is_dead()) || stationary) {
@@ -1117,6 +1129,7 @@ void Homing_projectile::handle_event(
 
 	add_dirty();                  // Paint new.
 	if (curtime < stop_time) {    // Keep going?
+		gwin->record_visual_tile_delta(visual_motion, before, pos, curtime, 100);
 		gwin->get_tqueue()->add(curtime + 100, this, udata);
 		if (channel < 0) {
 			return;
@@ -1139,9 +1152,13 @@ void Homing_projectile::handle_event(
 
 void Homing_projectile::paint() {
 	const int liftpix = pos.tz * c_tilesize / 2;
+	const auto off = gwin->sample_visual(&visual_motion);
+	gwin->set_visual_raster_phase(&visual_motion);
 	sprite.paint_shape(
-			(pos.tx - gwin->get_scrolltx()) * c_tilesize - liftpix - gwin->get_scrolltx_lo(),
-			(pos.ty - gwin->get_scrollty()) * c_tilesize - liftpix - gwin->get_scrollty_lo());
+		(pos.tx - gwin->get_render_scrolltx()) * c_tilesize - liftpix - gwin->get_scrolltx_lo() + off.x,
+		(pos.ty - gwin->get_render_scrollty()) * c_tilesize - liftpix - gwin->get_scrollty_lo() + off.y);
+	gwin->set_visual_raster_phase();
+
 }
 
 /**
@@ -1161,10 +1178,13 @@ TileRect Text_effect::Figure_text_pos() {
 			if (!outer->get_chunk()) {
 				return pos;
 			}
-			TileRect r = gwin->get_shape_rect(outer);
-			r.x -= gwin->get_scrolltx_lo();
-			r.y -= gwin->get_scrollty_lo();
-			return r;
+			// Follow the same presented pose as the sprite and its weapon.
+			if (Shape_frame* shape = outer->get_shape()) {
+				int x, y;
+				gwin->get_shape_location(outer, x, y);
+				return gwin->get_shape_rect(shape, x, y);
+			}
+			return gwin->get_shape_rect(outer);
 		}
 	} else {
 		int x;
@@ -1409,15 +1429,20 @@ int Weather_effect::get_minutes_left() const {
 class Particle : public ShapeID {
 	long ax = -1, ay = -1;    // Coords. where drawn in abs. pixels.
 	bool forward = true;
+	Visual_motion visual_motion;
 
 public:
 	Particle() : ShapeID(0, -1, SF_SPRITES_VGA) {}
 
 	// Move to next position.
-	void move(long dx, long dy) {
+	void move(long dx, long dy, bool respawn = false) {
+		auto* gw = Game_window::get_instance();
+		if (respawn || ax < 0 || ay < 0) visual_motion.reset();
+		else gw->record_visual_delta(visual_motion, ax - dx, ay - dy, Game::get_ticks(), 100);
 		ax = dx;
 		ay = dy;
 	}
+	const Visual_motion* motion() const { return &visual_motion; }
 
 	long get_ax() const {
 		return ax;
@@ -1466,12 +1491,16 @@ public:
 		const uint32 ascrolly = scrollty * static_cast<uint32>(c_tilesize);
 		const int    ax       = drop.get_ax();
 		const int    ay       = drop.get_ay();
-		const int    x        = ax - ascrollx;
-		const int    y        = ay - ascrolly;
+		auto* gw = Game_window::get_instance();
+		const auto off = gw->sample_visual(drop.motion());
+		const int x = ax - ascrollx - gw->get_scrolltx_lo() + off.x;
+		const int y = ay - ascrolly - gw->get_scrollty_lo() + off.y;
 		// Still on screen?  Restore pix.
 		if (x >= 0 && y >= 0 && x < w && y < h) {
 			Game_window* gwin = Game_window::get_instance();
+			gwin->set_visual_raster_phase(drop.motion());
 			drop.paint_shape(x, y);
+			gwin->set_visual_raster_phase();
 			gwin->add_dirty(gwin->clip_to_win(gwin->get_shape_rect(drop.get_shape(), x, y).enlarge(c_tilesize / 2)));
 		}
 	}
@@ -1508,7 +1537,7 @@ protected:
 		// Time to restart?
 		if (x < 0 || x >= w || y < 0 || y >= h || (delta == 0 && drop.get_framenum() == fraN)) {
 			const int r = rand();
-			drop.move(ascrollx + r % (w - w / 8), ascrolly + r % (h - h / 4));
+			drop.move(ascrollx + r % (w - w / 8), ascrolly + r % (h - h / 4), true);
 		} else {    // Next spot.
 			drop.move(drop.get_ax() + delta, drop.get_ay() + delta);
 		}
@@ -1604,8 +1633,8 @@ public:
 			return;    // Inside.
 		}
 		// Get transform table.
-		const int      scrolltx = gwin->get_scrolltx();
-		const int      scrollty = gwin->get_scrollty();
+		const int      scrolltx = gwin->get_render_scrolltx();
+		const int      scrollty = gwin->get_render_scrollty();
 		Image_window8* win      = gwin->get_win();
 		const int      w        = win->get_game_width();
 		const int      h        = win->get_game_height();
@@ -1877,9 +1906,11 @@ inline void Cloud::next(
 		set_start_pos(shape, w, h, x, y);
 		wx = x + scrollx;
 		wy = y + scrolly;
+		visual_motion.reset();
 	} else {
 		wx += deltax;
 		wy += deltay;
+		gwin->record_visual_delta(visual_motion, -deltax, -deltay, curtime, 100);
 		count--;
 	}
 	gwin->add_dirty(gwin->clip_to_win(gwin->get_shape_rect(shape, wx - scrollx, wy - scrolly).enlarge(c_tilesize / 2)));
@@ -1892,9 +1923,12 @@ inline void Cloud::next(
 void Cloud::paint() {
 	Game_window* gwin = Game_window::get_instance();
 	if (count > 0) {    // Might not have been started.
+		const auto off = gwin->sample_visual(&visual_motion);
+		gwin->set_visual_raster_phase(&visual_motion);
 		cloud.paint_shape(
-				wx - gwin->get_scrolltx() * c_tilesize - gwin->get_scrolltx_lo(),
-				wy - gwin->get_scrollty() * c_tilesize - gwin->get_scrollty_lo());
+				wx - gwin->get_render_scrolltx() * c_tilesize - gwin->get_scrolltx_lo() + off.x,
+				wy - gwin->get_render_scrollty() * c_tilesize - gwin->get_scrollty_lo() + off.y);
+		gwin->set_visual_raster_phase();
 	}
 }
 
@@ -1997,33 +2031,11 @@ void Earthquake::handle_event(
 		Audio::get_ptr()->play_sound_effect(Audio::game_sfx(60));
 	}
 
-	Game_window*  gwin = Game_window::get_instance();
-	Image_window* win  = gwin->get_win();
-	int           w    = win->get_game_width();
-	int           h    = win->get_game_height();
-	int           sx   = 0;
-	int           sy   = 0;
-	int           dx   = rand() % 9 - 4;
-	int           dy   = rand() % 9 - 4;
-	if (dx > 0) {
-		w -= dx;
-	} else {
-		w += dx;
-		sx -= dx;
-		dx = 0;
-	}
-	if (dy > 0) {
-		h -= dy;
-	} else {
-		h += dy;
-		sy -= dy;
-		dy = 0;
-	}
-	win->copy(sx, sy, w, h, dx, dy);
-	gwin->set_painted();
-	gwin->show();
-	// Shake back.
-	win->copy(dx, dy, w, h, sx, sy);
+	Game_window* gwin = Game_window::get_instance();
+	// No framebuffer copy, direct present or second shake timer.
+	// Original queued quake impulses use the same render-only displacement.
+	const int dx = rand() % 9 - 4, dy = rand() % 9 - 4;
+	gwin->impulse_visual_camera(dx, dy, Game::get_ticks());
 	if (++i < len) {    // More to do?  Put back in queue.
 		gwin->get_tqueue()->add(curtime + 100, this, udata);
 	} else {

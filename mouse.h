@@ -142,6 +142,7 @@ public:
 	Mouse(Game_window* gw, IDataSource& shapes);
 	~Mouse();
 
+	bool refresh_display_position();
 	void show(unsigned char* trans = nullptr);    // Paint it.
 
 	void hide();    // Stop showing the cursor.

@@ -219,14 +219,14 @@ void VideoOptions_gump::rebuild_buttons() {
 
 	// the text arrays are freed by the destructors of the buttons
 
-	std::vector<std::string> scalers;
-	scalers.reserve(Image_window::NumScalers);
-	for (int i = 0; i < Image_window::SDLScaler; i++) {
-		scalers.emplace_back(Image_window::get_displayname_for_scaler(i));
-	}
+	// Only filters that operate on the one subpixel raster are offered.
+	// HQx/ScaleFX/etc. would require the old competing world pipeline.
+	std::vector<std::string> scalers = {
+		Image_window::get_displayname_for_scaler(Image_window::point),
+		Image_window::get_displayname_for_scaler(Image_window::bilinear)};
 	buttons[id_scaler] = std::make_unique<VideoTextToggle>(
-			this, &VideoOptions_gump::toggle_scaler, std::move(scalers), scaler, get_button_pos_for_label(Strings::Scaler_()),
-			yForRow(3), 74);
+		this, &VideoOptions_gump::toggle_scaler, std::move(scalers), scaler == Image_window::bilinear ? 1 : 0,
+		get_button_pos_for_label(Strings::Scaler_()), yForRow(3), 74);
 
 	std::vector<std::string> game_restext;
 	game_restext.reserve(game_resolutions.size());
@@ -249,15 +249,7 @@ void VideoOptions_gump::rebuild_buttons() {
 	std::vector<std::string> fill_scaler_text
 			= {Image_window::get_displayname_for_scaler(Image_window::point),
 			   Image_window::get_displayname_for_scaler(Image_window::bilinear)};
-	{
-		const char* renderer_name = SDL_GetRendererName(SDL_GetRenderer(gwin->get_win()->get_screen_window()));
-		if (renderer_name && SDL_strcmp(renderer_name, "gpu") == 0) {
-			renderer_name = "GPU";
-		}
-		if (renderer_name) {
-			fill_scaler_text.emplace_back(renderer_name);
-		}
-	}
+
 	buttons[id_fill_scaler] = std::make_unique<VideoTextToggle>(
 			this, &VideoOptions_gump::toggle_fill_scaler, std::move(fill_scaler_text), fill_scaler,
 			get_button_pos_for_label(Strings::FillQuality_()), yForRow(7), 74);
@@ -304,7 +296,8 @@ void VideoOptions_gump::rebuild_dynamic_buttons() {
 	current_mode_pos               = std::max(current_mode_pos, get_button_pos_for_label(current_mode_label));
 #endif
 
-	const auto&  resolutionsref = fullscreen ? resolutions : win_resolutions;
+	auto& resolutionsref = fullscreen ? resolutions : win_resolutions;
+	if (resolutionsref.empty()) resolutionsref.push_back(resolution ? resolution : make_resolution(960, 600));
 	const uint32 current_res    = resolution;
 
 	std::vector<std::string> restext;
@@ -329,7 +322,8 @@ void VideoOptions_gump::rebuild_dynamic_buttons() {
 	buttons[id_resolution] = std::make_unique<VideoTextToggle>(
 			this, &VideoOptions_gump::toggle_resolution, std::move(restext), selected_res, current_mode_pos, yForRow(1), 74);
 
-	const int max_scales = scaling > 8 && scaling <= 16 ? scaling : 8;
+	scaling = std::clamp(scaling, 0, 15);
+	const int max_scales = 16;
 	const int num_scales = (scaler == Image_window::point || scaler == Image_window::interlaced || scaler == Image_window::bilinear
 							|| scaler == Image_window::SDLScaler)
 								   ? max_scales
@@ -461,24 +455,23 @@ void VideoOptions_gump::load_settings(bool Fullscreen) {
 		}
 	}
 
-	if (startup_fill_mode == 0) {
+	if (startup_fill_mode == 0 || fill_mode > Image_window::AspectCorrectCentre) {
 		startup_fill_mode = fill_mode;
 	}
 	has_ac = false;
 
 	if (game_resolutions.empty()) {
-		game_resolutions.reserve(5);
+		game_resolutions.reserve(8);
 		game_resolutions.push_back(0);    // Auto
 		game_resolutions.push_back(make_resolution(320, 200));
-#if defined(SDL_PLATFORM_IOS) || defined(ANDROID)
 		game_resolutions.push_back(make_resolution(400, 250));
 		game_resolutions.push_back(make_resolution(480, 300));
-#endif
-		auto it = std::find(game_resolutions.cbegin(), game_resolutions.cend(), game_resolution);
-		if (it == game_resolutions.cend()) {
-			game_resolutions.push_back(game_resolution);
-		}
+		game_resolutions.push_back(make_resolution(640, 400));
+		game_resolutions.push_back(make_resolution(800, 500));
 	}
+	// Separate window/fullscreen settings may have different custom areas.
+	if (std::find(game_resolutions.cbegin(), game_resolutions.cend(), game_resolution) == game_resolutions.cend())
+		game_resolutions.push_back(game_resolution);
 
 	if (day_palette_forced) {
 		if (Palette* pal = gwin->get_pal()) {
@@ -486,12 +479,7 @@ void VideoOptions_gump::load_settings(bool Fullscreen) {
 		}
 	}
 
-	o_resolution      = resolution;
-	o_scaling         = scaling;
-	o_scaler          = scaler;
-	o_fill_scaler     = fill_scaler;
-	o_fill_mode       = fill_mode;
-	o_game_resolution = game_resolution;
+
 }
 
 VideoOptions_gump::VideoOptions_gump() : Modal_gump(nullptr, -1), startup_fill_mode(static_cast<Image_window::FillMode>(0)) {
@@ -532,6 +520,13 @@ VideoOptions_gump::VideoOptions_gump() : Modal_gump(nullptr, -1), startup_fill_m
 	buttons[id_cancel]
 			= std::make_unique<VideoOptions_button>(this, &VideoOptions_gump::cancel, Strings::CANCEL(), 75, yForRow(12), 50);
 	load_settings(fullscreen);
+	o_resolution      = resolution;
+	o_scaling         = scaling;
+	o_scaler          = scaler;
+	o_fill_scaler     = fill_scaler;
+	o_fill_mode       = fill_mode;
+	o_game_resolution = game_resolution;
+	o_fullscreen = fullscreen;
 
 	rebuild_buttons();
 }
@@ -555,69 +550,63 @@ void VideoOptions_gump::save_settings() {
 	int gw   = get_width(game_resolution);
 	int gh   = get_height(game_resolution);
 
-	int tgw = gw;
-	int tgh = gh;
-	int tw;
-	int th;
-	Image_window::get_draw_dims(resx, resy, scaling + 1, fill_mode, tgw, tgh, tw, th);
-	std::string msg(Strings::Scaledsizelessthan320x200_());
-	msg += "\n";
-	msg += Strings::Exultmaybeunusable_();
-	msg += "\n";
-	msg += Strings::Applyanyway_();
-
-	if (tw / (scaling + 1) < 320 || th / (scaling + 1) < 200) {
-		if (!Yesno_gump::ask(msg.c_str(), nullptr, "TINY_BLACK_FONT")) {
-			return;
-		}
+	const auto fill_filter = [](int selected) {
+		return selected == 1 ? Image_window::bilinear : Image_window::point;
+	};
+	if (!gwin->resized(resx, resy, fullscreen != 0, gw, gh, scaling + 1, scaler, fill_mode, fill_filter(fill_scaler))) {
+		gclock->reset_palette();
+		set_pos();
+		SetPopupMessage("Video mode unavailable. Previous settings restored.");
+		gwin->set_all_dirty();
+		return;
 	}
-	gwin->resized(
-			resx, resy, fullscreen != 0, gw, gh, scaling + 1, scaler, fill_mode,
-			fill_scaler == 2   ? Image_window::SDLScaler
-			: fill_scaler == 1 ? Image_window::bilinear
-							   : Image_window::point);
 	gclock->reset_palette();
 	set_pos();
 	gwin->set_all_dirty();
-	msg = Strings::Settingsapplied_();
+	std::string msg = Strings::Settingsapplied_();
 	msg += "\n";
 	msg += Strings::Keep_();
-
 	if (!Countdown_gump::ask(msg.c_str(), 20)) {
-		resx = get_width(o_resolution);
-		resy = get_height(o_resolution);
-		gw   = get_width(o_game_resolution);
-		gh   = get_height(o_game_resolution);
-		bool o_fullscreen;
-		config->value("config/video/fullscreen", o_fullscreen, true);
-		if (fullscreen != o_fullscreen) {    // use old settings from the config
-			setup_video(o_fullscreen, TOGGLE_FULLSCREEN);
-		} else {
-			gwin->resized(
-					resx, resy, o_fullscreen, gw, gh, o_scaling + 1, o_scaler, o_fill_mode,
-					o_fill_scaler == 2   ? Image_window::SDLScaler
-					: o_fill_scaler == 1 ? Image_window::bilinear
-										 : Image_window::point);
-		}
+		// Restore the actual mode when this menu was opened or last accepted,
+		// not the settings of an uncommitted fullscreen preview.
+		gwin->resized(get_width(o_resolution), get_height(o_resolution), o_fullscreen != 0,
+			get_width(o_game_resolution), get_height(o_game_resolution), o_scaling + 1, o_scaler,
+			o_fill_mode, fill_filter(o_fill_scaler));
+		fullscreen = o_fullscreen;
+		share_settings = o_share_settings;
+		resolution = o_resolution;
+		scaling = o_scaling;
+		scaler = o_scaler;
+		game_resolution = o_game_resolution;
+		fill_mode = o_fill_mode;
+		fill_scaler = o_fill_scaler;
+		#if !defined(SDL_PLATFORM_IOS) && !defined(ANDROID)
+		buttons[id_fullscreen] = std::make_unique<VideoTextToggle>(
+			this, &VideoOptions_gump::toggle_fullscreen,
+			std::vector<std::string>{Strings::Disabled(), Strings::Enabled()}, fullscreen,
+			get_button_pos_for_label(Strings::FullScreen_()), yForRow(0), 74);
+		buttons[id_share_settings] = std::make_unique<VideoTextToggle>(
+			this, &VideoOptions_gump::toggle_share_settings,
+			std::vector<std::string>{Strings::No(), Strings::Yes()}, share_settings,
+			get_button_pos_for_label(Strings::andfullscreen_()), yForRow(11), 40);
+#endif
+		rebuild_buttons();
 		gclock->reset_palette();
 		set_pos();
 		gwin->set_all_dirty();
 	} else {
 		config->set("config/video/fullscreen", fullscreen ? "yes" : "no", false);
 		config->set("config/video/share_video_settings", share_settings ? "yes" : "no", false);
-		setup_video(
-				fullscreen != 0, SET_CONFIG, resx, resy, gw, gh, scaling + 1, scaler, fill_mode,
-				fill_scaler == 2   ? Image_window::SDLScaler
-				: fill_scaler == 1 ? Image_window::bilinear
-								   : Image_window::point);
+		setup_video(fullscreen != 0, SET_CONFIG, resx, resy, gw, gh, scaling + 1, scaler, fill_mode, fill_filter(fill_scaler));
 		config->write_back();
-		o_resolution      = resolution;
-		o_scaling         = scaling;
-		o_scaler          = scaler;
+		o_resolution = resolution;
+		o_scaling = scaling;
+		o_scaler = scaler;
 		o_game_resolution = game_resolution;
-		o_fill_mode       = fill_mode;
-		o_fill_scaler     = fill_scaler;
-		o_share_settings  = share_settings;
+		o_fill_mode = fill_mode;
+		o_fill_scaler = fill_scaler;
+		o_share_settings = share_settings;
+		o_fullscreen = fullscreen;
 	}
 
 	// Applying settings above re-runs the game clock's palette logic, so

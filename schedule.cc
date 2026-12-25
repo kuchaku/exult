@@ -52,6 +52,7 @@
 #include "path.h"
 #include "paths.h"
 #include "schedule.h"
+#include "formation_walk.h"
 #include "span.h"
 #include "ucmachine.h"
 #include "ucsched.h"
@@ -781,6 +782,10 @@ void Follow_avatar_schedule::now_what() {
 		return;
 	}
 	const uint32 curtime = SDL_GetTicks();    // Want the REAL time here.
+	if (is_blocked && curtime >= next_path_time && follow_formation_slot(npc, av, true)) {
+		next_path_time = curtime + 1000;
+		return;
+	}
 	if (!is_blocked) {                        // Not blocked?
 		npc->follow(av);                      // Then continue following.
 		return;

@@ -28,6 +28,7 @@
 #	include <config.h>
 #endif
 
+#include "manual_walk_timing.h"
 #include "gamewin.h"
 
 #include "Astar.h"
@@ -84,6 +85,7 @@
 #include "version.h"
 #include "virstone.h"
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -317,15 +319,15 @@ Game_window::Game_window(
 		  text_bg(false), step_tile_delta(8), allow_right_pathfind(2), scroll_with_mouse(false), alternate_drop(false),
 		  allow_autonotes(false), allow_enhancements(false), in_exult_menu(false), extended_intro(false), load_palette_timer(0),
 		  plasma_start_color(0), plasma_cycle_range(0), skip_lift(255), paint_eggs(false), paint_egg_areas(0), armageddon(false),
-		  walk_in_formation(false), debug(0), blits(0), scrolltx_l(0), scrollty_l(0), scrolltx_lp(0), scrollty_lp(0),
-		  scrolltx_lo(0), scrollty_lo(0), avposx_ld(0), avposy_ld(0), lerping_enabled(0) {
+		  walk_in_formation(false), debug(0), blits(0), scrolltx_l(0), scrollty_l(0),
+		  scrolltx_lo(0), scrollty_lo(0) {
 	game_window = this;    // Set static ->.
 	clock       = new Game_clock(tqueue);
 	shape_man   = new Shape_manager();    // Create the single instance.
 	maps.push_back(map);                  // Map #0.
 	// Create window.
 	win = new Image_window8(width, height, gwidth, gheight, scale, fullscreen, scaler, fillmode, fillsclr);
-	win->set_title("Exult Ultima VII Engine");
+	win->set_title("Exult GLIDE06 + WALK03");
 	pal = new Palette();
 	Game_singletons::init(this);    // Everything but 'usecode' exists.
 	Shape_frame::set_to_render(win->get_ib8());
@@ -385,8 +387,8 @@ Game_window::Game_window(
 	walk_in_formation = str != "no";
 	config->set("config/gameplay/formation", walk_in_formation ? "yes" : "no", false);
 
-	config->value("config/gameplay/smooth_scrolling", lerping_enabled, 0);
-	config->set("config/gameplay/smooth_scrolling", lerping_enabled, false);
+	// GLIDE04 is the sole motion authority, independent of upstream settings.
+	config->set("config/gameplay/smooth_scrolling", 0, false);
 	config->value("config/gameplay/alternate_drop", str, "no");
 	alternate_drop = str == "yes";
 	config->set("config/gameplay/alternate_drop", alternate_drop ? "yes" : "no", false);
@@ -488,6 +490,7 @@ Game_window::Game_window(
  *  Blank out screen.
  */
 void Game_window::clear_screen(bool update) {
+	win->invalidate_visual_raster();
 	win->BeginPaintIntoGuardBand(nullptr, nullptr, nullptr, nullptr);
 	win->fill8(0, win->get_full_width(), win->get_full_height(), win->get_start_x(), win->get_start_y());
 
@@ -592,10 +595,9 @@ void Game_window::init_files(bool cycle) {
 	// Force clock to start.
 	tqueue->add(timer, clock, this);
 	// Go to starting chunk
-	scrolltx_lp = scrolltx_l = scrolltx = game->get_start_tile_x();
-	scrollty_lp = scrollty_l = scrollty = game->get_start_tile_y();
-	scrolltx_lo = scrollty_lo = 0;
-	avposx_ld = avposy_ld = 0;
+	scrolltx_l = scrolltx = game->get_start_tile_x();
+	scrollty_l = scrollty = game->get_start_tile_y();
+	reset_visual_camera();
 
 	// initialize keybinder
 	delete keybinder;
@@ -677,8 +679,7 @@ void Game_window::set_moving_barge(Barge_object* b) {
 	} else if (!b && moving_barge) {
 		moving_barge->done();    // No longer 'barging'.
 		// Smooth scroll: prevent jerkiness on offboarding, especially the flying carpet.
-		scrolltx_lp = scrolltx_l = scrolltx;
-		scrollty_lp = scrollty_l = scrollty;
+		reset_visual_camera();
 		landing_barge            = moving_barge;
 	}
 	moving_barge = b;
@@ -916,14 +917,14 @@ int Game_window::get_unused_npc() {
  *  Resize event occurred.
  */
 
-void Game_window::resized(
+bool Game_window::resized(
 		unsigned int neww, unsigned int newh, bool newfs, unsigned int newgw, unsigned int newgh, unsigned int newsc,
 		unsigned int newsclr, Image_window::FillMode newfill, unsigned int newfillsclr) {
-	win->resized(neww, newh, newfs, newgw, newgh, newsc, newsclr, newfill, newfillsclr);
+	const bool applied = win->resized(neww, newh, newfs, newgw, newgh, newsc, newsclr, newfill, newfillsclr);
 	pal->apply(false);
 	Shape_frame::set_to_render(win->get_ib8());
 	if (!main_actor) {    // In case we're before start.
-		return;
+		return applied;
 	}
 	center_view(main_actor->get_tile());
 	paint();
@@ -937,6 +938,7 @@ void Game_window::resized(
 		g_shortcutBar->set_changed();
 	}
 	Face_stats::UpdateButtons();
+	return applied;
 }
 
 /*
@@ -1088,6 +1090,7 @@ bool Game_window::rotatecolours() {
 void Game_window::set_scrolls(int newscrolltx, int newscrollty) {
 	scrolltx = newscrolltx;
 	scrollty = newscrollty;
+	reset_visual_camera();
 	// Set scroll box.
 	// Let's try 2x2 tiles.
 	scroll_bounds.w = scroll_bounds.h = 2;
@@ -1278,39 +1281,21 @@ inline void Get_shape_location(Tile_coord t, int scrolltx, int scrollty, int& x,
  *  Get screen loc. of object which MUST be on the map (no owner).
  */
 
+
 void Game_window::get_shape_location(const Game_object* obj, int& x, int& y) {
 	const Tile_coord t = obj->get_tile();
-	Get_shape_location(t, scrolltx, scrollty, x, y);
-	bool apply_avpos = false;
-	// Smooth scroll barges but only if the Avatar is on board,
-	// otherwise the barge could be jerking during automatic boarding.
-	if (moving_barge && moving_barge->contains(get_main_actor())) {
-		if (moving_barge->is_grouped_member(obj)) {
-			apply_avpos = true;
-		}
-	} else {
-		// Smooth scroll the avatar
-		const Actor* actor = obj->as_actor();
-		if (obj == get_camera_actor()) {
-			apply_avpos = true;
-		} else if (actor && actor->is_in_party() && lerping_enabled) {
-			// Apply the same lerping offset to party members
-			apply_avpos = true;
-		} else if (landing_barge && lerping_enabled && landing_barge->is_grouped_member(obj)) {
-			// Keep party and barge in sync during landing.
-			apply_avpos = true;
-		}
-	}
-	if (apply_avpos) {
-		x += avposx_ld;
-		y += avposy_ld;
+	Get_shape_location(t, get_render_scrolltx(), get_render_scrollty(), x, y);
+	if (smooth_painting) {
+		const auto offset = sample_visual(obj->get_visual_motion());
+		x += offset.x;
+		y += offset.y;
 	}
 	x -= scrolltx_lo;
 	y -= scrollty_lo;
 }
 
 void Game_window::get_shape_location(const Tile_coord& t, int& x, int& y) {
-	Get_shape_location(t, scrolltx, scrollty, x, y);
+	Get_shape_location(t, get_render_scrolltx(), get_render_scrollty(), x, y);
 	x -= scrolltx_lo;
 	y -= scrollty_lo;
 }
@@ -1529,10 +1514,9 @@ void Game_window::read_gwin() {
 	}
 
 	// Start with scroll coords (in tiles).
-	scrolltx_lp = scrolltx_l = scrolltx = gin.read2();
-	scrollty_lp = scrollty_l = scrollty = gin.read2();
-	scrolltx_lo = scrollty_lo = 0;
-	avposx_ld = avposy_ld = 0;
+	scrolltx_l = scrolltx = gin.read2();
+	scrollty_l = scrollty = gin.read2();
+	reset_visual_camera();
 	// Read clock.
 	clock->reset();
 	clock->set_day(gin.read2());
@@ -1658,17 +1642,8 @@ void Game_window::view_right() {
 	const int old_rcx = ((scrolltx + (w - 1) / c_tilesize) / c_tiles_per_chunk) % c_num_chunks;
 	scrolltx          = INCR_TILE(scrolltx);
 	scroll_bounds.x   = INCR_TILE(scroll_bounds.x);
-	if (gump_man->showing_gumps()) {    // Gump on screen?
-		paint();
-		return;
-	}
-	map->read_map_data();    // Be sure objects are present.
-	// Shift image to left.
-	win->copy(c_tilesize, 0, w - c_tilesize, h, 0, 0);
-	// Paint 1 column to right.
-	paint(w - c_tilesize, 0, c_tilesize, h);
-	dirty.x -= c_tilesize;    // Shift dirty rect.
-	dirty = clip_to_win(dirty);
+	map->read_map_data(); // original logical map/chunk update
+	set_all_dirty(); // presentation owns every pixel; no legacy scroll copy
 	// New chunk?
 	const int new_rcx = ((scrolltx + (w - 1) / c_tilesize) / c_tiles_per_chunk) % c_num_chunks;
 	if (new_rcx != old_rcx) {
@@ -1681,16 +1656,8 @@ void Game_window::view_left() {
 	// Want to wrap.
 	scrolltx        = DECR_TILE(scrolltx);
 	scroll_bounds.x = DECR_TILE(scroll_bounds.x);
-	if (gump_man->showing_gumps()) {    // Gump on screen?
-		paint();
-		return;
-	}
-	map->read_map_data();    // Be sure objects are present.
-	win->copy(0, 0, get_width() - c_tilesize, get_height(), c_tilesize, 0);
-	const int h = get_height();
-	paint(0, 0, c_tilesize, h);
-	dirty.x += c_tilesize;    // Shift dirty rect.
-	dirty = clip_to_win(dirty);
+	map->read_map_data(); // original logical map/chunk update
+	set_all_dirty(); // presentation owns every pixel; no legacy scroll copy
 	// New chunk?
 	const int new_lcx = (scrolltx / c_tiles_per_chunk) % c_num_chunks;
 	if (new_lcx != old_lcx) {
@@ -1705,15 +1672,8 @@ void Game_window::view_down() {
 	const int old_bcy = ((scrollty + (h - 1) / c_tilesize) / c_tiles_per_chunk) % c_num_chunks;
 	scrollty          = INCR_TILE(scrollty);
 	scroll_bounds.y   = INCR_TILE(scroll_bounds.y);
-	if (gump_man->showing_gumps()) {    // Gump on screen?
-		paint();
-		return;
-	}
-	map->read_map_data();    // Be sure objects are present.
-	win->copy(0, c_tilesize, w, h - c_tilesize, 0, 0);
-	paint(0, h - c_tilesize, w, c_tilesize);
-	dirty.y -= c_tilesize;    // Shift dirty rect.
-	dirty = clip_to_win(dirty);
+	map->read_map_data(); // original logical map/chunk update
+	set_all_dirty(); // presentation owns every pixel; no legacy scroll copy
 	// New chunk?
 	const int new_bcy = ((scrollty + (h - 1) / c_tilesize) / c_tiles_per_chunk) % c_num_chunks;
 	if (new_bcy != old_bcy) {
@@ -1726,16 +1686,8 @@ void Game_window::view_up() {
 	// Want to wrap.
 	scrollty        = DECR_TILE(scrollty);
 	scroll_bounds.y = DECR_TILE(scroll_bounds.y);
-	if (gump_man->showing_gumps()) {    // Gump on screen?
-		paint();
-		return;
-	}
-	map->read_map_data();    // Be sure objects are present.
-	const int w = get_width();
-	win->copy(0, 0, w, get_height() - c_tilesize, 0, c_tilesize);
-	paint(0, 0, w, c_tilesize);
-	dirty.y += c_tilesize;    // Shift dirty rect.
-	dirty = clip_to_win(dirty);
+	map->read_map_data(); // original logical map/chunk update
+	set_all_dirty(); // presentation owns every pixel; no legacy scroll copy
 	// New chunk?
 	const int new_tcy = (scrollty / c_tiles_per_chunk) % c_num_chunks;
 	if (new_tcy != old_tcy) {
@@ -1755,6 +1707,23 @@ Gump* Game_window::get_dragging_gump() {
  *  Alternative start actor function
  *  Placed in an alternative function to prevent breaking barges
  */
+// Both manual direction and double-click pathfinding replace an Avatar
+// walking command. Actor::start(delay=0) preserves the queued callback;
+// that is correct for normal steps but not an obsolete blocked-path retry.
+// Only adjust an unusually late callback after a valid new player command.
+// All scheduling uses the original logic clock and regular walking speed.
+static void Refresh_manual_walk_callback(Main_actor* avatar, Time_queue* queue, int speed, int previous_speed) {
+	if (!avatar->get_action() || queue->is_paused()) {
+		return;
+	}
+	const long remaining = queue->find_delay(avatar, Game::get_ticks());
+	if (Manual_walk_timing::stale_callback(remaining, speed, previous_speed)) {
+		avatar->start(speed, speed);
+		std::cout << "GLIDE06 WALK: replaced stale callback (" << remaining
+		          << " ms -> " << speed << " ms)" << std::endl;
+	}
+}
+
 void Game_window::start_actor_alt(
 		int winx, int winy,    // Mouse position to aim for.
 		int speed              // Msecs. between frames.
@@ -1856,7 +1825,9 @@ void Game_window::start_actor_alt(
 	// Wrap:
 	tx = (tx + c_num_tiles) % c_num_tiles;
 	ty = (ty + c_num_tiles) % c_num_tiles;
+	const int previous_speed = main_actor->get_frame_time();
 	main_actor->walk_to_tile(tx, ty, lift, speed, 0);
+	Refresh_manual_walk_callback(main_actor, tqueue, speed, previous_speed);
 	if (walk_in_formation && main_actor->get_action()) {
 		//++++++In this case, may need to set schedules back to
 		// follow_avatar after, say, sitting.++++++++++
@@ -1945,12 +1916,15 @@ void Game_window::start_actor_along_path(
 	const int        liftpixels = 4 * lift;    // Figure abs. tile.
 	const Tile_coord dest(
 			get_scrolltx() + (winx + liftpixels) / c_tilesize, get_scrollty() + (winy + liftpixels) / c_tilesize, lift);
+	const int previous_speed = main_actor->get_frame_time();
 	if (!main_actor->walk_path_to_tile(dest, speed)) {
 		cout << "Couldn't find path for Avatar." << endl;
 		if (touch_pathfind) {
 			Mouse::mouse()->flash_shape(Mouse::blocked);
 		}
 	} else {
+		Refresh_manual_walk_callback(main_actor, tqueue, speed, previous_speed);
+		if (walk_in_formation && main_actor->get_action()) main_actor->get_action()->set_get_party(true);
 		if (touch_pathfind) {
 			get_effects()->add_effect(std::make_unique<Sprites_effect>(18, dest, 0, 0, 0, 0));
 		}
@@ -2095,12 +2069,15 @@ Game_object* Game_window::find_object(
 	cout << "Clicked at tile (" << get_scrolltx() + x / c_tilesize << ", " << get_scrollty() + y / c_tilesize << ")" << endl;
 #endif
 	const int not_above = get_render_skip_lift();
-	// Figure chunk #'s.
-	const int start_cx = ((scrolltx + x / c_tilesize) / c_tiles_per_chunk) % c_num_chunks;
-	const int start_cy = ((scrollty + y / c_tilesize) / c_tiles_per_chunk) % c_num_chunks;
-	// Check 1 chunk down & right too.
-	const int stop_cx = (2 + (scrolltx + (x + 4 * not_above) / c_tilesize) / c_tiles_per_chunk) % c_num_chunks;
-	const int stop_cy = (2 + (scrollty + (y + 4 * not_above) / c_tilesize) / c_tiles_per_chunk) % c_num_chunks;
+	// Use the last displayed transform for selection only; gameplay still
+	// queries logical tiles. Include adjacent chunks for interpolating actors.
+	const auto camera = presented_smooth ? presented_camera : Visual_motion::Offset{};
+	const int pickx = x + camera.x;
+	const int picky = y + camera.y;
+	const int start_cx = (c_num_chunks + (scrolltx + pickx / c_tilesize) / c_tiles_per_chunk - (presented_smooth ? 1 : 0)) % c_num_chunks;
+	const int start_cy = (c_num_chunks + (scrollty + picky / c_tilesize) / c_tiles_per_chunk - (presented_smooth ? 1 : 0)) % c_num_chunks;
+	const int stop_cx = (2 + (scrolltx + (pickx + 4 * not_above) / c_tilesize) / c_tiles_per_chunk) % c_num_chunks;
+	const int stop_cy = (2 + (scrollty + (picky + 4 * not_above) / c_tilesize) / c_tiles_per_chunk) % c_num_chunks;
 
 	Game_object* best  = nullptr;    // Find 'best' one.
 	bool         trans = true;       // Try to avoid 'transparent' objs.
@@ -2114,15 +2091,20 @@ Game_object* Game_window::find_object(
 			Object_iterator next(olist->get_objects());
 			Game_object*    obj;
 			while ((obj = next.get_next()) != nullptr) {
-				if (obj->get_lift() >= not_above || !get_shape_rect(obj).has_world_point(x, y) || !obj->is_findable()) {
+				if (obj->get_lift() >= not_above || !obj->is_findable()) {
 					continue;
 				}
 				// Check the shape itself.
 				Shape_frame* s = obj->get_shape();
 				int          ox;
 				int          oy;
-				get_shape_location(obj, ox, oy);
-				if (!s->has_point(x - ox, y - oy)) {
+				Get_shape_location(obj->get_tile(), scrolltx, scrollty, ox, oy);
+				if (presented_smooth) {
+					const auto offset = obj->get_visual_motion() ? obj->get_visual_motion()->offset(presented_tick) : Visual_motion::Offset{};
+					ox += offset.x - camera.x;
+					oy += offset.y - camera.y;
+				}
+				if (!s || !get_shape_rect(s, ox, oy).has_world_point(x, y) || !s->has_point(x - ox, y - oy)) {
 					continue;
 				}
 				// Fixes key under rock in BG at [915, 2434, 0]; need to
@@ -3001,6 +2983,7 @@ void Game_window::setup_game(bool map_editing) {
 }
 
 void Game_window::plasma(int w, int h, int x, int y, int startc, int endc) {
+	win->invalidate_visual_raster();
 	win->BeginPaintIntoGuardBand(&x, &y, &w, &h);
 	Image_buffer8* ibuf = get_win()->get_ib8();
 

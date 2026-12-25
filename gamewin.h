@@ -29,6 +29,7 @@
 #include "shapeinf.h"
 #include "tiles.h"
 #include "vgafile.h"
+#include "visual_motion.h"
 
 #include <array>
 #include <memory>
@@ -263,7 +264,7 @@ public:
 	}
 
 	// Resize event occurred.
-	void resized(
+	bool resized(
 			unsigned int neww, unsigned int newh, bool newfs, unsigned int newgw, unsigned int newgh, unsigned int newsc,
 			unsigned int newsclr, Image_window::FillMode newfill, unsigned int newfillsclr);
 
@@ -748,13 +749,20 @@ public:
 	}
 
 	bool show(bool force = false) {    // Returns true if blit occurred.
-		if (painted || force) {
+		if (painted || force || win->has_pending_world_upload()) {
 			win->show();
 			++blits;
 			painted = false;
 			return true;
 		}
 		return false;
+	}
+
+	bool present_game_frame() {
+		const bool result = win->present_game_frame(painted);
+		painted = false;
+		if (result) ++blits;
+		return result;
 	}
 
 	void clear_dirty() {    // Clear dirty rectangle.
@@ -974,23 +982,44 @@ private:
 	// Interpolated painting stuff, for smooth scrolling
 	//
 
-	// These are saved scroll positions
+	// Camera and actors use the same render-only segment model.
 	int scrolltx_l, scrollty_l;
-	int scrolltx_lp, scrollty_lp;
-	// These are the pixel offset that needs to be subtracted from shape
-	// positions due to smooth scrolling
+	int render_scrolltx = 0, render_scrollty = 0;
 	int scrolltx_lo, scrollty_lo;
-	// Delta for camera actor position in pixels due to lerping of position
-	int avposx_ld, avposy_ld;
-	// Is lerping enabled
-	int lerping_enabled;
+	double camera_raster_x = 0, camera_raster_y = 0;
+	Visual_motion camera_motion, quake_motion;
+	std::uint32_t motion_window_start = 0, motion_window_duration = 0;
+	std::uint32_t motion_render_tick = 0;
+	bool motion_was_active = false;
+	bool smooth_painting = false;
+	bool presentation_only_pose = false;
+
+	void reset_visual_camera();
+
+	// Last displayed camera offset for accurate mouse picking between paints.
+	Visual_motion::Offset presented_camera;
+	std::uint32_t presented_tick = 0;
+	bool presented_smooth = false;
 
 public:
-	// Reset (well update really) saved lerp scroll positions
-	void lerp_reset();
-
-	// (Re)paint the entire screen using a lerp factor 0-0x10000
-	void paint_lerped(int factor);
+	void record_visual_delta(Visual_motion& motion, int dx, int dy, std::uint32_t now, int delay);
+	void finalize_visual_delta(Visual_motion& motion, std::uint32_t now, int delay);
+	void impulse_visual_camera(int dx, int dy, std::uint32_t now) {
+		record_visual_delta(quake_motion, dx, dy, now, 100);
+	}
+	void record_visual_tile_delta(Visual_motion& motion, const Tile_coord& before, const Tile_coord& after,
+		std::uint32_t now, int delay, int dx = 0, int dy = 0);
+	Visual_motion::Offset sample_visual(const Visual_motion* motion) const;
+	bool is_presentation_only_pose() const { return presentation_only_pose; }
+	double visual_walk_phase(const Visual_motion* motion) const {
+		return smooth_painting && motion_was_active && motion ? motion->walk_phase(motion_render_tick) : -1;
+	}
+	void set_visual_raster_phase(const Visual_motion* motion = nullptr, const Visual_motion* parent = nullptr);
+	void clear_visual_raster_phase();
+	void capture_visual_camera(std::uint32_t now);
+	int get_render_scrolltx() const { return smooth_painting ? render_scrolltx : scrolltx; }
+	int get_render_scrollty() const { return smooth_painting ? render_scrollty : scrollty; }
+	bool paint_visual_motion(std::uint32_t now);
 
 	inline int get_scrolltx_lo() const {
 		return scrolltx_lo;
@@ -1000,13 +1029,6 @@ public:
 		return scrollty_lo;
 	}
 
-	int is_lerping_enabled() const {
-		return lerping_enabled;
-	}
-
-	void set_lerping_enabled(int e) {
-		lerping_enabled = e;
-	}
 
 	Game_render* get_render() {
 		return render;

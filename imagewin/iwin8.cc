@@ -99,7 +99,9 @@ void Image_window8::set_palette(
 		int                  maxval,       // Highest val. for each color.
 		int                  brightness    // Brightness control (100 = normal).
 ) {
-	// Get the colors.
+	// Get the colors, noting genuine changes to the retained RGB texture.
+	unsigned char previous[sizeof(colors)];
+	std::memcpy(previous, colors, sizeof(colors));
 	SDL_Color colors2[256];
 	for (int i = 0; i < 256; i++) {
 		colors2[i].r = colors[i * 3] = GammaRed[Get_color8(rgbs[3 * i], maxval, brightness)];
@@ -116,7 +118,10 @@ void Image_window8::set_palette(
 			SDL_SetPaletteColors(draw_surface_palette, colors2, 0, 256);
 		}
 	}
-	// Layer textures are palette snapshots; refresh them.
+	// Layer and world RGB textures are palette snapshots; refresh them.
+	if (std::memcmp(previous, colors, sizeof(colors)) != 0) {
+		pending_world_upload = true;
+	}
 	mark_all_layers_dirty();
 }
 
@@ -152,6 +157,7 @@ void Image_window8::rotate_colors(
 	}
 
 	if (upd) {    // Take effect now?
+		pending_world_upload = true; // Rotated water/fire palette, same geometry.
 		SDL_Color colors2[256];
 		for (int i = 0; i < 256; i++) {
 			colors2[i].r = colors[i * 3];

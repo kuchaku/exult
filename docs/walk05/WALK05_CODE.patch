@@ -1,0 +1,241 @@
+--- a/walk03_render.h
++++ b/walk03_render.h
+@@ -4,6 +4,9 @@
+ #define EXULT_WALK03_RENDER_H
+ #include "walk03_config.h"
+ #include "walk03_pixels.h"
++#include "walk05_match.h"
++#include "files/U7file.h"
++#include "fnames.h"
+ #include "shapeid.h"
+ #include "vgafile.h"
+ #include "ibuf8.h"
+@@ -65,6 +68,7 @@
+     std::array<std::unique_ptr<Shape_frame>,8> frames;
+     std::array<Attachment,8> hands;
+     int count=0;
++    bool custom=false,can_auto=false,auto_attempted=false;
+     Render_pose get(double phase) const{
+         if(!count||phase<0)return {};
+         int i=std::min(count-1,int(phase*count/4.0));return {frames[i].get(),hands[i]};
+@@ -88,7 +92,7 @@
+     w=image.width/count;h=image.height;png_image_free(&image);return ok;
+ }
+ inline Raster rgba_frame(const std::vector<Byte>& bytes,int w,int h,int count,int i,
+-                         const Raster& baseline,const Palette& pal){
++                         const Raster& baseline,const Palette& pal,const Raster* original=nullptr,const Palette* source_pal=nullptr){
+     // Determine edited occupied bounds before matching duplicates in baseline.
+     Box b{w,h,-1,-1};
+     for(int y=0;y<h;++y)for(int x=0;x<w;++x)
+@@ -96,15 +100,22 @@
+     Raster r(w,h);const Box bb=baseline.bounds();
+     for(int y=0;y<h;++y)for(int x=0;x<w;++x){
+         auto* rgba=&bytes[(y*w*count+i*w+x)*4];
+-        Byte prev=baseline.at(x-b.x+bb.x,y-b.y+bb.y);
+-        r.pixels[y*w+x]=map_color(pal,rgba,prev);
++        const int bx=x-b.x+bb.x,by=y-b.y+bb.y;
++        Byte prev=baseline.at(bx,by);
++        // Unedited original art uses the native index even when SI deliberately
++        // changes the RGB value at that index. Edited colors use SI palette RGB.
++        if(original&&source_pal&&rgba[3]>=128&&prev!=255
++            &&color_equal(*source_pal,original->at(bx,by),rgba))r.pixels[y*w+x]=prev;
++        else r.pixels[y*w+x]=map_color(pal,rgba,prev);
+     }return r;
+ }
+ class Assets {
+     std::map<int,Reference> refs;
+     std::map<int,Cycle> cycles;
+-    Palette palette{};
+-    bool palette_ok=false;
++    Palette palette{},si_palette{};
++    bool palette_ok=false,si_palette_ok=false,si_palette_loaded=false;
++    bool last_bg=true;
++    bool game_initialized=false;
+     unsigned generation=0;
+     bool initialized=false;
+     static int key(int shape,int dir){return shape*64+dir;}
+@@ -128,15 +139,48 @@
+         palette_ok=bool(p.read(reinterpret_cast<char*>(palette.data()),palette.size()))&&p.peek()==std::char_traits<char>::eof();
+         std::cout<<"WALK03: "<<refs.size()<<" party reference cycles; RGB loader "<<(palette_ok?"ready":"unavailable")<<"\n";
+     }
+-    bool build_party(Cycle& c,const Reference& ref){
+-        const auto source_a=native(ref.shape,ref.refdir|1);
+-        if(!source_a.reference||source_a.box.w()!=ref.w||source_a.box.h()!=ref.h||fingerprint(source_a.raster,source_a.box)!=ref.hash)return false;
+-        const auto source_b=native(ref.shape,ref.refdir|2),source_s=native(ref.shape,ref.refdir);
++    void load_si_palette(){
++        si_palette_loaded=true;si_palette_ok=false;
++        try{
++            const U7multiobject source(PALETTES_FLX,PATCH_PALETTES,0);
++            size_t len=0;const auto raw=source.retrieve(len);
++            si_palette_ok=base_palette(raw.get(),len,si_palette);
++        }catch(...){ /* missing base palette: use native NPC animation */ }
++        std::cout<<"WALK05: Serpent Isle base palette "<<(si_palette_ok?"ready":"unavailable")<<"\n";
++    }
++    // Shape numbers are not a cross-game identity. Verify both contacts and
++    // the standing pose, including transparent holes and index or RGB identity.
++    const Reference* match_si(int shape,int dir){
++        if(!palette_ok||!si_palette_ok)return nullptr;
++        const int refdir=dir==32?48:dir;
++        const auto a=native(shape,refdir|1),b=native(shape,refdir|2),s=native(shape,refdir);
++        if(!a.reference||!b.reference||!s.reference)return nullptr;
++        const bool mirror=dir==32;
++        const Reference* unique=nullptr;
++        bool ambiguous=false;
++        for(const auto& entry:refs){
++            const auto& r=entry.second;
++            if(r.dir!=dir||r.refdir!=refdir)continue;
++            if(!match_native_pose(r.poses[0],palette,a.raster,si_palette,mirror)
++                ||!match_native_pose(r.poses[1],palette,s.raster,si_palette,mirror)
++                ||!match_native_pose(r.poses[2],palette,b.raster,si_palette,mirror)
++                ||!match_native_pose(r.poses[3],palette,s.raster,si_palette,mirror))continue;
++            if(r.shape==shape)return &r; // Prefer original ID, ONLY after pixel match.
++            if(unique)ambiguous=true;
++            else unique=&r;
++        }
++        return ambiguous?nullptr:unique;
++    }
++    bool build_party(Cycle& c,const Reference& ref,int shape,bool bg){
++        const auto source_a=native(shape,ref.refdir|1);
++        if(!source_a.reference)return false;
++        if(bg&&(source_a.box.w()!=ref.w||source_a.box.h()!=ref.h||fingerprint(source_a.raster,source_a.box)!=ref.hash))return false;
++        const auto source_b=native(shape,ref.refdir|2),source_s=native(shape,ref.refdir);
+         if(!source_b.reference||!source_s.reference)return false;
+         Point origin{ref.x+64-source_a.box.x,ref.y+64-source_a.box.y};
+         const bool mirror=ref.dir==32;
+         if(mirror){
+-            const auto west=native(ref.shape,33);if(!west.reference)return false;
++            const auto west=native(shape,33);if(!west.reference)return false;
+             auto mb=ref.poses[0].bounds();
+             origin.x=(mb.x+mb.r+1)/2+1-((west.box.x+west.box.r+1)/2-64);
+             origin.y=mb.b-(west.box.b-64);
+@@ -154,10 +198,17 @@
+         }
+         if(!external){count=4;w=h=64;}
+         for(int i=0;i<count;++i){
+-            const int base=i*4/count;const Raster& old=ref.poses[base];
+-            Raster r=external?rgba_frame(pixels,w,h,count,i,old,palette):old;
+-            Box b=r.bounds();if(!b.valid())return false;
++            const int base=i*4/count;
+             const Native& n=base==0?source_a:base==2?source_b:source_s;
++            Raster remapped;
++            const Raster* old=&ref.poses[base];
++            if(!bg){
++                if(!match_native_pose(*old,palette,n.raster,si_palette,mirror,&remapped))return false;
++                old=&remapped;
++            }
++            const Palette& output_pal=bg?palette:si_palette;
++            Raster r=external?rgba_frame(pixels,w,h,count,i,*old,output_pal,bg?nullptr:&ref.poses[base],bg?nullptr:&palette):*old;
++            Box b=r.bounds();if(!b.valid())return false;
+             const int frame=ref.refdir|(base==0?1:base==2?2:0);
+             Point o{origin.x+(w-64)/2+layout.origin.x-layout.body[i].x,origin.y+(h-64)/2+layout.origin.y-layout.body[i].y};
+             auto a=attachment(frame,n.box,{64,64},b,o,mirror);
+@@ -165,7 +216,7 @@
+             if(!make_frame(c,i,r,o,a))return false;
+         }
+         c.count=count;
+-        std::cout<<"WALK03: party "<<party_name(ref.shape)<<" "<<direction_name(ref.dir)<<" "<<count<<" poses ("<<(external?"PNG":"reference")<<")\n";
++        std::cout<<(bg?"WALK03: BG party ":"WALK05: SI party ")<<party_name(ref.shape)<<" "<<direction_name(ref.dir)<<" "<<count<<" poses ("<<(external?"PNG":"reference")<<") shape "<<shape<<"\n";
+         return true;
+     }
+     bool build_npc(Cycle& c,int shape,int dir){
+@@ -190,23 +241,43 @@
+ public:
+     Render_pose get(int shape,int dir,double phase,bool bg,bool human){
+         auto& r=runtime();
++        if(shape<0||shape>1023||dir<0||dir>48||dir%16||phase<0)return {};
+         if(!initialized||generation!=r.graphics_generation){
+             generation=r.graphics_generation;initialized=true;cycles.clear();load_reference();
++            si_palette_loaded=false;
+         }
+-        const auto it=refs.find(key(shape,dir));
+-        const bool party=bg&&it!=refs.end();
+-        if(!party&&(!r.settings.npcs||!human))return {};
+-        if(shape<0||shape>1023||dir<0||dir>48||dir%16||phase<0)return {};
++        if(!game_initialized||last_bg!=bg){
++            game_initialized=true;last_bg=bg;cycles.clear();si_palette_loaded=false;
++        }
++        if(!bg&&!si_palette_loaded)load_si_palette();
+         const int k=key(shape,dir)+(bg?0:65536);
+         auto* reference=ShapeID(shape,dir|1).get_shape();
+         auto old=cycles.find(k);
+         if(old==cycles.end()||old->second.reference!=reference){
+             Cycle c;c.reference=reference;
+-            if(party){if(!build_party(c,it->second))std::cout<<"WALK03: party reference mismatch/invalid PNG "<<shape<<"/"<<dir<<"; stock fallback\n";}
+-            else build_npc(c,shape,dir);
++            const auto it=refs.find(key(shape,dir));
++            const Reference* party=bg?(it!=refs.end()?&it->second:nullptr):match_si(shape,dir);
++            if(party){
++                if(!build_party(c,*party,shape,bg)){
++                    std::cout<<"WALK05: party reference mismatch/invalid PNG "<<shape<<"/"<<dir<<"; stock fallback\n";
++                    c=Cycle{};c.reference=reference;
++                }
++            }
++            // Cache the selected custom cycle independently of the automatic
++            // NPC toggle. A custom match remains enabled with NPCs disabled.
++            c.custom=c.count>0;
++            c.can_auto=!bg||!party;
+             old=cycles.insert_or_assign(k,std::move(c)).first;
+         }
+-        return old->second.get(phase);
++        auto& cycle=old->second;
++        if(!cycle.custom){
++            if(!r.settings.npcs||!human||!cycle.can_auto)return {};
++            if(!cycle.auto_attempted){
++                cycle.auto_attempted=true;
++                build_npc(cycle,shape,dir);
++            }
++        }
++        return cycle.get(phase);
+     }
+ };
+ inline Render_pose frame(int shape,int dir,double phase,bool bg,bool human){
+--- /dev/null
++++ b/walk05_match.h
+@@ -0,0 +1,47 @@
++// WALK05: compare exact visible pixels independent of shape ID or palette index.
++// SPDX-License-Identifier: GPL-2.0-or-later
++#ifndef EXULT_WALK05_MATCH_H
++#define EXULT_WALK05_MATCH_H
++#include "walk03_pixels.h"
++namespace walk03 {
++// Exult's native base palette is VGA 6-bit RGB, either single or interleaved
++// with the secondary palette. Never sample the changing screen/light palette.
++inline bool base_palette(const Byte* raw,size_t len,Palette& out) {
++    if(!raw || (len!=768 && len!=1536))return false;
++    Palette result{};
++    const size_t stride=len==768?1:2;
++    for(size_t i=0;i<result.size();++i){
++        if(raw[i*stride]>63)return false;
++        result[i]=raw[i*stride]*4;
++    }
++    out=result;return true;
++}
++// Compare tight rectangles, ignoring padding: exact index identity OR exact RGB.
++// Index identity also handles a shared sprite with game-specific palette colors.
++// On success, optionally return the reference pose at its original aligned
++// coordinates, with the native game's exact per-pixel palette indices.
++// This preserves duplicate RGB entries and never changes the silhouette.
++inline bool match_native_pose(const Raster& reference,const Palette& reference_pal,
++                              const Raster& native,const Palette& native_pal,
++                              bool mirror,Raster* indexed=nullptr){
++    const Box a=reference.bounds(),b=native.bounds();
++    if(!a.valid()||!b.valid()||a.w()!=b.w()||a.h()!=b.h())return false;
++    bool same_indices=true,same_rgb=true;
++    Raster result;
++    if(indexed)result=Raster(reference.w,reference.h);
++    for(int y=0;y<a.h();++y)for(int x=0;x<a.w();++x){
++        Byte old=reference.at(a.x+x,a.y+y);
++        Byte now=native.at(mirror?b.r-x:b.x+x,b.y+y);
++        if((old==255)!=(now==255))return false;
++        if(old!=255){
++            if(old!=now)same_indices=false;
++            for(int c=0;c<3;++c)if(reference_pal[old*3+c]!=native_pal[now*3+c])same_rgb=false;
++            if(!same_indices&&!same_rgb)return false;
++        }
++        if(indexed)result.pixels[(a.y+y)*result.w+a.x+x]=now;
++    }
++    if(indexed)*indexed=std::move(result);
++    return true;
++}
++}
++#endif

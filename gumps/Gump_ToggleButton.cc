@@ -59,6 +59,7 @@ void Gump_ToggleButton::unpush(MouseButton button) {
 bool Gump_ToggleTextButton::activate(MouseButton button) {
 	int       delta;
 	const int numselections = selections.size();
+	if (numselections <= 0) return false;
 	if (button == MouseButton::Left) {
 		delta = 1;
 	} else if (button == MouseButton::Right) {
@@ -67,7 +68,7 @@ bool Gump_ToggleTextButton::activate(MouseButton button) {
 		return false;
 	}
 
-	set_frame((get_framenum() + delta) % numselections);
+	set_frame((std::max(0, get_framenum()) + delta) % numselections);
 	text = selections[get_framenum()];
 	init();
 	toggle(get_framenum());
@@ -76,7 +77,10 @@ bool Gump_ToggleTextButton::activate(MouseButton button) {
 }
 
 void Gump_ToggleTextButton::setselection(int selectionnum) {
+	if (selectionnum < 0 || size_t(selectionnum) >= selections.size()) return;
 	set_frame(selectionnum);
+	text = selections[selectionnum];
+	init();
 	gwin->add_dirty(get_rect());
 }
 

@@ -206,7 +206,7 @@
 0x5CA:    Use outline color :
 0x5CB:    Hide missing items:
 0x5CC:Text Background:
-0x5CD:Smooth scrolling:
+0x5CD:GLIDE05 fixed motion:
 0x5CE:Skip intro:
 0x5CF:Skip scripted first scene:
 0x5D0:Use extended SI intro:

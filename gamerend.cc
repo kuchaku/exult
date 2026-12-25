@@ -24,10 +24,14 @@
 #endif
 
 #include "gamerend.h"
+#include "world_depth_order.h"
+#include <unordered_map>
+#include <unordered_set>
 
 #include "Gump.h"
 #include "Gump_manager.h"
 #include "actors.h"
+#include "barge.h"
 #include "cheat.h"
 #include "chunks.h"
 #include "drag.h"
@@ -36,12 +40,15 @@
 #include "gameclk.h"
 #include "gamemap.h"
 #include "gamewin.h"
+#include "walk03_config.h"
+#include "presentation_clock.h"
 #include "ignore_unused_variable_warning.h"
 #include "objiter.h"
 #include "perf.h"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 
 /*
  *  Paint just the map with given top-left-corner tile.
@@ -52,6 +59,7 @@ void Game_window::paint_map_at_tile(
 		int toptx, int topty,
 		int skip_above    // Don't display above this lift.
 ) {
+	win->invalidate_visual_raster();
 	const int savescrolltx = scrolltx;
 	const int savescrollty = scrollty;
 	const int saveskip     = skip_lift;
@@ -138,13 +146,13 @@ static void Paint_selected_chunks(
 	int            cy;    // Chunk #'s.
 	// Paint all the flat scenery.
 	for (cy = start_chunky; cy != stop_chunky; cy = INCR_CHUNK(cy)) {
-		const int yoff = Figure_screen_offset(cy, gwin->get_scrollty()) - gwin->get_scrollty_lo();
+		const int yoff = Figure_screen_offset(cy, gwin->get_render_scrollty()) - gwin->get_scrollty_lo();
 		for (cx = start_chunkx; cx != stop_chunkx; cx = INCR_CHUNK(cx)) {
 			Map_chunk* chunk = map->get_chunk(cx, cy);
 			if (!chunk->is_selected()) {
 				continue;
 			}
-			const int xoff = Figure_screen_offset(cx, gwin->get_scrolltx()) - gwin->get_scrolltx_lo();
+			const int xoff = Figure_screen_offset(cx, gwin->get_render_scrolltx()) - gwin->get_scrolltx_lo();
 			win->fill_translucent8(0, c_chunksize, c_chunksize, xoff, yoff, xform);
 		}
 	}
@@ -163,9 +171,9 @@ void Game_render::paint_terrain_only(int start_chunkx, int start_chunky, int sto
 	// Paint all the flat scenery.
 	for (int pass = 1; pass <= 3; pass++) {
 		for (cy = start_chunky; cy != stop_chunky; cy = INCR_CHUNK(cy)) {
-			const int yoff = Figure_screen_offset(cy, gwin->scrollty) - gwin->get_scrollty_lo();
+			const int yoff = Figure_screen_offset(cy, gwin->get_render_scrollty()) - gwin->get_scrollty_lo();
 			for (cx = start_chunkx; cx != stop_chunkx; cx = INCR_CHUNK(cx)) {
-				const int xoff = Figure_screen_offset(cx, gwin->scrolltx) - gwin->get_scrolltx_lo();
+				const int xoff = Figure_screen_offset(cx, gwin->get_render_scrolltx()) - gwin->get_scrolltx_lo();
 				if (pass < 3) {
 					Map_chunk* chunk = map->get_chunk(cx, cy);
 					chunk->get_terrain()->render_all(cx, cy, pass);
@@ -196,10 +204,15 @@ int Game_render::paint_map(
 	Game_map*      map  = gwin->map;
 	Shape_manager* sman = gwin->shape_man;
 	render_seq++;    // Increment sequence #.
+	// Keep the classic traversal for editor/transport and master-off mode.
+	// Otherwise collect a single world-sprite render queue.
+	std::vector<Game_object*> ordered_roots;
+	auto* collect = walk03::runtime().settings.enabled && !cheat.in_map_editor() && !gwin->get_moving_barge()
+		? &ordered_roots : nullptr;
 	gwin->painted = true;
 
-	const int scrolltx      = gwin->scrolltx;
-	const int scrollty      = gwin->scrollty;
+	const int scrolltx      = gwin->get_render_scrolltx();
+	const int scrollty      = gwin->get_render_scrollty();
 	int       light_sources = 0;    // Count light sources found.
 	// Get chunks to start with, starting
 	//   1 tile left/above.
@@ -236,7 +249,7 @@ int Game_render::paint_map(
 		const int yoff = Figure_screen_offset(cy, scrollty) - gwin->get_scrollty_lo();
 		for (cx = start_chunkx; cx != stop_chunkx; cx = INCR_CHUNK(cx)) {
 			const int xoff = Figure_screen_offset(cx, scrolltx) - gwin->get_scrolltx_lo();
-			paint_chunk_flat_rles(cx, cy, xoff, yoff);
+			paint_chunk_flat_rles(cx, cy, xoff, yoff, collect);
 		}
 	}
 	// Draw the chunk grid in Map editor cheat mode.
@@ -254,15 +267,16 @@ int Game_render::paint_map(
 	const int tmp_stopy = DECR_CHUNK(start_chunky);
 	for (cy = start_chunky; cy != stop_chunky; cy = INCR_CHUNK(cy)) {
 		for (int dx = start_chunkx, dy = cy; dx != stop_chunkx && dy != tmp_stopy; dx = INCR_CHUNK(dx), dy = DECR_CHUNK(dy)) {
-			light_sources += paint_chunk_objects(dx, dy);
+			light_sources += paint_chunk_objects(dx, dy, collect);
 		}
 	}
 	for (cx = (start_chunkx + 1) % c_num_chunks; cx != stop_chunkx; cx = INCR_CHUNK(cx)) {
 		for (int dx = cx, dy = (stop_chunky - 1 + c_num_chunks) % c_num_chunks; dx != stop_chunkx && dy != tmp_stopy;
 			 dx = INCR_CHUNK(dx), dy = DECR_CHUNK(dy)) {
-			light_sources += paint_chunk_objects(dx, dy);
+			light_sources += paint_chunk_objects(dx, dy, collect);
 		}
 	}
+	if (collect) paint_sorted_objects(ordered_roots);
 	/// Dungeon Blackness (but disable in map editor mode)
 	if (static_cast<int>(gwin->in_dungeon) >= gwin->skip_above_actor && !cheat.in_map_editor()) {
 		paint_blackness(start_chunkx, start_chunky, stop_chunkx, stop_chunky, gwin->ice_dungeon ? 73 : 0);
@@ -274,7 +288,9 @@ int Game_render::paint_map(
 	for (const auto& it : sel) {
 		Game_object* obj = it.get();
 		if (!obj->get_owner() && obj->get_lift() < render_skip) {
+			gwin->set_visual_raster_phase(obj->get_visual_motion());
 			obj->paint_outline(HIT_PIXEL);
+			gwin->set_visual_raster_phase();
 		}
 	}
 
@@ -329,6 +345,20 @@ void Game_window::paint(
 		int x, int y, int w, int h    // Rectangle to cover.
 ) {
 	auto perftimer = PerformanceTimer::GetScopedPerfTimer(__func__);
+	if (!smooth_painting) {
+		// A partial legacy repaint cannot safely share a backing buffer with
+		// the previous interpolated view. Repaint at the logical tile origin
+		// and make world picking use that same view (especially modal targets).
+		if (presented_smooth) {
+			x = win->get_start_x();
+			y = win->get_start_y();
+			w = win->get_full_width();
+			h = win->get_full_height();
+		}
+		presented_smooth = false;
+		presented_camera = {};
+		win->invalidate_visual_raster();
+	}
 
 	if (!win->ready()) {
 		return;
@@ -366,6 +396,7 @@ void Game_window::paint(
 
 	effects->paint();    // Draw sprites.
 
+	clear_visual_raster_phase();
 	win->set_clip(x, y, w, h);    // Clip to this area.
 	// Fill black into unpainted regions
 	if (y < 0) {
@@ -391,7 +422,7 @@ void Game_window::paint(
 	gump_man->paint(true);
 
 	// Complete repaint?
-	if (!gx && !gy && gw == get_width() && gh == get_height() && main_actor) {
+	if (!presentation_only_pose && !gx && !gy && gw == get_width() && gh == get_height() && main_actor) {
 		// Look for lights.
 		Actor*    party[9];    // Get party, including Avatar.
 		const int cnt           = get_party(party, 1);
@@ -424,93 +455,134 @@ void Game_window::paint() {
 	paint_dirty();
 }
 
-void Game_window::lerp_reset() {
-	scrolltx_lp = scrolltx_l;
-	scrollty_lp = scrollty_l;
-	scrolltx_l  = scrolltx;
-	scrollty_l  = scrollty;
+void Game_window::reset_visual_camera() {
+	scrolltx_l = scrolltx;
+	scrollty_l = scrollty;
+	camera_motion.reset();
+	quake_motion.reset();
+	scrolltx_lo = scrollty_lo = 0;
+	camera_raster_x = camera_raster_y = 0;
+	presented_camera = {};
+	presented_smooth = false;
+	win->invalidate_visual_raster();
 }
 
-void Game_window::paint_lerped(int factor) {
-	if (factor < 0) {
-		factor = 0;
+void Game_window::record_visual_delta(Visual_motion& motion, int dx, int dy, std::uint32_t now, int delay) {
+	if (!dx && !dy) return;
+	const auto duration = visual_step_duration(std::max(1, delay), 100);
+	motion.retarget(dx, dy, now, duration, walk03::rate_scale(walk03::runtime().settings,get_std_delay(),duration));
+	const auto elapsed = now - motion_window_start;
+	const auto remaining = elapsed < motion_window_duration ? motion_window_duration - elapsed : 0;
+	motion_window_start = now;
+	motion_window_duration = std::max(remaining, duration);
+}
+
+void Game_window::finalize_visual_delta(Visual_motion& motion, std::uint32_t now, int delay) {
+	const auto duration = visual_step_duration(std::max(1, delay), 100);
+	if (!motion.set_duration_at_start(now, duration, walk03::rate_scale(walk03::runtime().settings,get_std_delay(),duration))) return;
+	const auto elapsed = now - motion_window_start;
+	const auto remaining = elapsed < motion_window_duration ? motion_window_duration - elapsed : 0;
+	motion_window_start = now;
+	motion_window_duration = std::max(remaining, duration);
+}
+
+void Game_window::record_visual_tile_delta(Visual_motion& motion, const Tile_coord& before, const Tile_coord& after,
+		std::uint32_t now, int delay, int dx, int dy) {
+	const int dz = before.tz - after.tz;
+	record_visual_delta(motion, SUB_TILE(before.tx, after.tx) * c_tilesize - dz * (c_tilesize / 2) + dx,
+		SUB_TILE(before.ty, after.ty) * c_tilesize - dz * (c_tilesize / 2) + dy, now, delay);
+}
+
+Visual_motion::Offset Game_window::sample_visual(const Visual_motion* motion) const {
+	return smooth_painting && motion ? motion->offset(motion_render_tick) : Visual_motion::Offset{};
+}
+
+void Game_window::set_visual_raster_phase(const Visual_motion* motion, const Visual_motion* parent) {
+	if (!smooth_painting) return;
+	double x = camera_raster_x, y = camera_raster_y;
+	for (const auto* m : {motion,parent}) {
+		if (!m) continue;
+		const auto p = m->offset(motion_render_tick);
+		const auto e = m->exact_offset(motion_render_tick);
+		x += e.x - p.x;
+		y += e.y - p.y;
 	}
-	if (factor > 0x10000) {
-		factor = 0x10000;
-	}
+	win->set_visual_raster_phase(x,y);
+}
+void Game_window::clear_visual_raster_phase() {
+	win->set_visual_raster_phase(0,0);
+}
 
-	const int saved_scrolltx = scrolltx;
-	const int saved_scrollty = scrollty;
-
-	scrolltx = scrolltx_l;
-	scrollty = scrollty_l;
-
-	int dx = (scrolltx_lp - scrolltx);
-	int dy = (scrollty_lp - scrollty);
-
-	// wrap around fixing...
-	while (dx < -c_num_tiles / 2) {
-		dx += c_num_tiles;
-	}
-	while (dx > c_num_tiles / 2) {
-		dx -= c_num_tiles;
-	}
-	while (dy < -c_num_tiles / 2) {
-		dy += c_num_tiles;
-	}
-	while (dy > c_num_tiles / 2) {
-		dy -= c_num_tiles;
-	}
-
-	// Only allow lerping to occur within say a 4 tile limit
-	if (dx > -4 && dx < 4 && dy > -4 && dy < 4) {
-		dx *= c_tilesize;
-		dy *= c_tilesize;
-		scrolltx *= c_tilesize;
-		scrollty *= c_tilesize;
-
-		scrolltx = scrolltx + (dx * (0x10000 - factor)) / 0x10000;
-		scrollty = scrollty + (dy * (0x10000 - factor)) / 0x10000;
-
-		dx = scrolltx % c_tilesize;
-		dy = scrollty % c_tilesize;
-
-		avposx_ld = scrolltx - saved_scrolltx * c_tilesize;
-		avposy_ld = scrollty - saved_scrollty * c_tilesize;
-
-		while (avposx_ld < -c_num_tiles * c_tilesize / 2) {
-			avposx_ld += c_num_tiles * c_tilesize;
+void Game_window::capture_visual_camera(std::uint32_t now) {
+	const int dx = SUB_TILE(scrolltx_l, scrolltx);
+	const int dy = SUB_TILE(scrollty_l, scrollty);
+	if (dx || dy) {
+		const auto* motion = camera_actor ? camera_actor->get_visual_motion() : nullptr;
+		std::uint32_t ms = motion ? motion->remaining(now) : 0;
+		if (!ms) ms = visual_step_duration(get_std_delay(), 100);
+		if (std::abs(dx) < 4 && std::abs(dy) < 4) {
+			camera_motion.retarget(dx * c_tilesize, dy * c_tilesize, now, ms);
+		} else {
+			camera_motion.reset();
 		}
-		while (avposx_ld > c_num_tiles * c_tilesize / 2) {
-			avposx_ld -= c_num_tiles * c_tilesize;
-		}
-		while (avposy_ld < -c_num_tiles * c_tilesize / 2) {
-			avposy_ld += c_num_tiles * c_tilesize;
-		}
-		while (avposy_ld > c_num_tiles * c_tilesize / 2) {
-			avposy_ld -= c_num_tiles * c_tilesize;
-		}
-
-		scrolltx = ((scrolltx / c_tilesize) + c_num_tiles) % c_num_tiles;
-		scrollty = ((scrollty / c_tilesize) + c_num_tiles) % c_num_tiles;
-
-		// printf ("f %05x %i-%i %i.%i\n", factor, scrolltx_lp, scrolltx_l,
-		// scrolltx, dx);
-	} else {
-		dx = 0;
-		dy = 0;
+		scrolltx_l = scrolltx;
+		scrollty_l = scrollty;
 	}
+}
 
-	// Set pixel offset needed for lerping
-	scrolltx_lo = dx;
-	scrollty_lo = dy;
+bool Game_window::paint_visual_motion(std::uint32_t now) {
+	if (walk03::runtime().poll(now)) set_all_dirty();
 
-	paint();
+	const bool active = camera_motion.active(now) || quake_motion.active(now) || now - motion_window_start < motion_window_duration;
+	if (!active && !motion_was_active && !is_dirty() && win->has_refined_world()) {
+		presented_smooth = false;
+		return false;
+	}
+	motion_was_active = active; // always paint the exact endpoint once
 
-	scrolltx    = saved_scrolltx;
-	scrollty    = saved_scrollty;
+	// Reuse the original smooth-scroll renderer's tile origin + residual pixel
+	// offset, but compute both from the same sampled camera, including seams.
+	auto camera = camera_motion.offset(now);
+	const auto shake = quake_motion.offset(now);
+	camera.x += shake.x; camera.y += shake.y;
+	constexpr int world_pixels = c_num_tiles * c_tilesize;
+	const auto wrap_pixel = [](int value) {
+		const int remainder = value % world_pixels;
+		return remainder < 0 ? remainder + world_pixels : remainder;
+	};
+	const int px = wrap_pixel(scrolltx * c_tilesize + camera.x);
+	const int py = wrap_pixel(scrollty * c_tilesize + camera.y);
+	render_scrolltx = px / c_tilesize;
+	render_scrollty = py / c_tilesize;
+	scrolltx_lo = px % c_tilesize;
+	scrollty_lo = py % c_tilesize;
+
+	motion_render_tick = now;
+	// The camera and all objects are evaluated at the identical timestamp.
+	// Quantize only at the subpixel raster, rather than translating the
+	// already-composited scene (which causes foreground wobble).
+	const auto exact = camera_motion.exact_offset(now);
+	const auto shake_exact = quake_motion.exact_offset(now);
+	camera_raster_x = camera.x - exact.x - shake_exact.x;
+	camera_raster_y = camera.y - exact.y - shake_exact.y;
+	presentation_only_pose = !is_dirty() && win->has_refined_world();
+	smooth_painting = true;
+	const bool refined = win->begin_visual_raster();
+	set_visual_raster_phase();
+	set_all_dirty();
+	paint_dirty();
+	clear_visual_raster_phase();
+	if (refined) win->end_visual_raster();
+	smooth_painting = false;
+	presentation_only_pose = false;
+	set_painted();
+
 	scrolltx_lo = scrollty_lo = 0;
-	avposx_ld = avposy_ld = 0;
+	camera_raster_x = camera_raster_y = 0;
+	presented_camera = camera;
+	presented_tick = now;
+	presented_smooth = active;
+	return true;
 }
 
 /*
@@ -536,7 +608,7 @@ void Game_render::paint_chunk_flats(
 
 void Game_render::paint_chunk_flat_rles(
 		int cx, int cy,       // Chunk coords (0 - 12*16).
-		int xoff, int yoff    // Pixel offset of top-of-screen.
+		int xoff, int yoff, std::vector<Game_object*>* sorted    // Pixel offset of top-of-screen.
 ) {
 	ignore_unused_variable_warning(xoff, yoff);
 	Game_window*         gwin  = Game_window::get_instance();
@@ -544,7 +616,13 @@ void Game_render::paint_chunk_flat_rles(
 	Flat_object_iterator next(olist);    // Do flat RLE objects.
 	Game_object*         obj;
 	while ((obj = next.get_next()) != nullptr) {
+		if (sorted && obj->is_dragable()) {
+			sorted->push_back(obj);
+			continue;
+		}
+		gwin->set_visual_raster_phase(obj->get_visual_motion());
 		obj->paint();
+		gwin->set_visual_raster_phase();
 	}
 }
 
@@ -555,7 +633,7 @@ void Game_render::paint_chunk_flat_rles(
  */
 
 int Game_render::paint_chunk_objects(
-		int cx, int cy    // Chunk coords (0 - 12*16).
+		int cx, int cy, std::vector<Game_object*>* sorted    // Chunk coords (0 - 12*16).
 ) {
 	Game_object*      obj;
 	Game_window*      gwin          = Game_window::get_instance();
@@ -576,7 +654,9 @@ int Game_render::paint_chunk_objects(
 	Nonflat_object_iterator next(olist);
 
 	while ((obj = next.get_next()) != nullptr) {
-		if (obj->render_seq != render_seq) {
+		if (sorted) {
+			if (obj->get_lift() < skip) sorted->push_back(obj);
+		} else if (obj->render_seq != render_seq) {
 			paint_object(obj);
 		}
 	}
@@ -589,18 +669,64 @@ int Game_render::paint_chunk_objects(
  *  Render an object after first rendering any that it depends on.
  */
 
-void Game_render::paint_object(Game_object* obj) {
-	const int lift = obj->get_lift();
-	if (lift >= skip) {
-		return;
-	}
-	obj->render_seq                          = render_seq;
-	const Game_object::Game_object_set& deps = obj->get_dependencies();
-	for (auto* dep : deps) {
-		if (dep && dep->render_seq != render_seq) {
-			paint_object(dep);
+// Gather the exact native traversal closure first. The postorder provides
+// stable tie-breaking and a safe order for any pre-existing dependency cycle.
+void Game_render::paint_sorted_objects(const std::vector<Game_object*>& roots) {
+	auto* win = Game_window::get_instance();
+	skip = win->get_render_skip_lift();
+	std::unordered_set<Game_object*> seen;
+	std::vector<Game_object*> objects;
+	seen.reserve(roots.size());
+	objects.reserve(roots.size());
+	auto visit = [&](auto&& self, Game_object* obj) -> void {
+		if (!obj || obj->get_lift() >= skip || !seen.insert(obj).second) return;
+		for (auto* dep : obj->get_dependencies()) self(self,dep);
+		objects.push_back(obj);
+	};
+	for (auto* root : roots) visit(visit,root);
+	std::unordered_map<Game_object*,size_t> indices;
+	indices.reserve(objects.size());
+	for (size_t i=0;i<objects.size();++i) indices.emplace(objects[i],i);
+	std::vector<world_depth::Node> nodes;
+	nodes.reserve(objects.size());
+	for (auto* obj : objects) {
+		int x,y;
+		win->get_shape_location(obj,x,y);
+		const auto& info = obj->get_info();
+		const int frame = obj->get_framenum();
+		// A body/held weapon is one sprite group. Loose weapons and ordinary
+		// one-tile items share this same sort. Keep multi-tile/occluding
+		// structures and significant vertical extents under native relations.
+		const bool sprite = obj->as_actor() ||
+			(!info.occludes() && info.get_shape_class()!=Shape_info::building
+			 && info.get_3d_xtiles(frame)<=1 && info.get_3d_ytiles(frame)<=1
+			 && info.get_3d_height()<5);
+		world_depth::Node node{x,y,obj->get_lift(),sprite,{}};
+		for (auto* dep : obj->get_dependencies()) {
+			const auto it=indices.find(dep);
+			if (it!=indices.end()) node.deps.push_back(it->second);
 		}
+		nodes.push_back(std::move(node));
 	}
+	const auto ordering = world_depth::sort(nodes);
+	for (const auto i : ordering.order) paint_object_only(objects[i]);
+	skip = 255;
+}
+
+void Game_render::paint_object(Game_object* obj) {
+	if (obj->get_lift() >= skip) return;
+	obj->render_seq = render_seq;
+	for (auto* dep : obj->get_dependencies()) {
+		if (dep && dep->render_seq != render_seq) paint_object(dep);
+	}
+	paint_object_only(obj);
+}
+
+void Game_render::paint_object_only(Game_object* obj) {
+	if (obj->get_lift() >= skip) return;
+	obj->render_seq = render_seq;
+	auto* gwin = Game_window::get_instance();
+	gwin->set_visual_raster_phase(obj->get_visual_motion());
 	int bbox_x, bbox_y;
 	Game_window::get_instance()->get_shape_location(obj, bbox_x, bbox_y);
 
@@ -615,6 +741,7 @@ void Game_render::paint_object(Game_object* obj) {
 		obj->get_info().paint_bbox(
 				bbox_x, bbox_y, obj->get_framenum(), Game_window::get_instance()->get_win()->get_ib8(), bbox_palindex, 1);
 	}
+	gwin->set_visual_raster_phase();
 }
 
 /*
@@ -654,9 +781,9 @@ void Game_render::paint_blackness(int start_chunkx, int start_chunky, int stop_c
 	for (int cy = start_chunky; cy != stop_chunky; cy = INCR_CHUNK(cy)) {
 		for (int cx = start_chunkx; cx != stop_chunkx; cx = INCR_CHUNK(cx)) {
 			// Coord of the left edge
-			const int xoff = Figure_screen_offset(cx, gwin->scrolltx) - off - gwin->get_scrolltx_lo();
+			const int xoff = Figure_screen_offset(cx, gwin->get_render_scrolltx()) - off - gwin->get_scrolltx_lo();
 			// Coord of the top edge
-			int y = Figure_screen_offset(cy, gwin->scrollty) - off - gwin->get_scrollty_lo();
+			int y = Figure_screen_offset(cy, gwin->get_render_scrollty()) - off - gwin->get_scrollty_lo();
 
 			// Need the chunk cache (needs to be setup!)
 			Map_chunk* mc = gwin->map->get_chunk(cx, cy);

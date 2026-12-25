@@ -26,6 +26,7 @@
 #include "singles.h"
 #include "tiles.h"
 #include "tqueue.h"
+#include "visual_motion.h"
 
 #include <list>
 #include <memory>
@@ -108,6 +109,7 @@ public:
 class Special_effect : public Time_sensitive, public Game_singletons {
 protected:
 	Game_window* gwin;
+	Visual_motion visual_motion;
 
 public:
 	Special_effect();
@@ -415,6 +417,7 @@ public:
  */
 class Cloud {
 	ShapeID    cloud;
+	Visual_motion visual_motion;
 	long       wx, wy;            // Position within world.
 	short      deltax, deltay;    // How to move.
 	int        count;             // Counts down to 0.

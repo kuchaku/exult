@@ -535,6 +535,26 @@ int Game_object::get_dir_facing() const {
  *  location is invalid (chunk = 0).
  */
 
+void Game_object::record_visual_step(const Tile_coord& before, int delay, std::uint32_t now, bool walking) {
+	const auto to = get_tile();
+	const int dx = SUB_TILE(before.tx, to.tx);
+	const int dy = SUB_TILE(before.ty, to.ty);
+	const int dz = before.tz - to.tz;
+	if (!(dx || dy || dz)) return;
+	if (std::abs(dx) > 2 || std::abs(dy) > 2 || std::abs(dz) > 1) {
+		clear_visual_motion();
+		return;
+	}
+	if (!visual_motion) visual_motion = std::make_unique<Visual_motion>();
+	gwin->record_visual_delta(*visual_motion, dx * c_tilesize - dz * (c_tilesize / 2),
+		dy * c_tilesize - dz * (c_tilesize / 2), now, delay);
+	if (walking && (dx || dy)) visual_motion->mark_walk(now);
+}
+
+void Game_object::finalize_visual_step(std::uint32_t now, int delay) {
+	if (visual_motion) gwin->finalize_visual_delta(*visual_motion, now, delay);
+}
+
 void Game_object::move(int newtx, int newty, int newlift, int newmap) {
 	// Figure new chunk.
 	const int newcx  = newtx / c_tiles_per_chunk;
@@ -548,6 +568,9 @@ void Game_object::move(int newtx, int newty, int newlift, int newmap) {
 		return;    // Bad loc.
 	}
 	Map_chunk*               oldchunk = chunk;    // Remove from old.
+	const Tile_coord before = oldchunk ? get_tile() : Tile_coord(-1, -1, -1);
+	const int visual_interval = visual_move_interval;
+	visual_move_interval = 0;
 	const Game_object_shared keep     = shared_from_this();
 	if (oldchunk) {
 		gwin->add_dirty(this);    // Want to repaint old area.
@@ -558,6 +581,19 @@ void Game_object::move(int newtx, int newty, int newlift, int newmap) {
 	ty = newty % c_tiles_per_chunk;
 	newchunk->add(this);      // Updates 'chunk'.
 	gwin->add_dirty(this);    // And repaint new area.
+	// Explicit transport reinsertion publishes its accepted delta once, at
+	// the barge, after all world members have been reinserted.
+	if (!visual_transport) {
+		const bool adjacent = oldchunk && oldchunk->get_map() == newchunk->get_map()
+			&& std::abs(SUB_TILE(before.tx, newtx)) <= 2
+			&& std::abs(SUB_TILE(before.ty, newty)) <= 2
+			&& std::abs(before.tz - newlift) <= 1;
+		if (adjacent && !as_actor() && !as_barge() && (newmap < 0 || visual_interval > 0)) {
+			record_visual_step(before, visual_interval > 0 ? visual_interval : gwin->get_std_delay(), Game::get_ticks());
+		} else {
+			clear_visual_motion();
+		}
+	}
 }
 
 void Game_object::move(const Tile_coord& t, int newmap) {

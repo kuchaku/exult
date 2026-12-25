@@ -75,6 +75,13 @@ void Image_buffer8::get(
 		Image_buffer* dest,    // Copy to here.
 		int srcx, int srcy     // Upper-left corner of source rect.
 ) {
+	if (visual_raster) {
+		for (unsigned y=0;y<dest->get_height();++y)
+			for (unsigned x=0;x<dest->get_width();++x)
+				dest->put_pixel8(visual_raster.get(srcx+x,srcy+y),x,y);
+		return;
+	}
+
 	int srcw  = dest->width;
 	int srch  = dest->height;
 	int destx = 0;
@@ -138,6 +145,8 @@ void Image_buffer8::fill_static(int black, int gray, int white) {
  */
 
 void Image_buffer8::fill8(unsigned char pix) {
+	if (visual_raster) { visual_raster.clear(pix); return; }
+
 	unsigned char* pixels = bits - offset_y * line_width - offset_x;
 	const int      cnt    = line_width * height;
 	for (int i = 0; i < cnt; i++) {
@@ -150,6 +159,8 @@ void Image_buffer8::fill8(unsigned char pix) {
  */
 
 void Image_buffer8::fill8(unsigned char pix, int srcw, int srch, int destx, int desty) {
+	if (visual_raster) { visual_raster.fill(pix,destx,desty,srcw,srch,visual_clip()); return; }
+
 	int srcx = 0;
 	int srcy = 0;
 	// Constrain to window's space.
@@ -171,6 +182,8 @@ void Image_buffer8::fill8(unsigned char pix, int srcw, int srch, int destx, int 
  */
 
 void Image_buffer8::fill_hline8(unsigned char pix, int srcw, int destx, int desty) {
+	if (visual_raster) { visual_raster.fill(pix,destx,desty,srcw,1,visual_clip()); return; }
+
 	int srcx = 0;
 	// Constrain to window's space.
 	if (!clip_x(srcx, srcw, destx, desty)) {
@@ -237,6 +250,21 @@ constexpr static bool isoob(int x, int y, int cx, int cw, int cy, int ch) {
 }
 
 void Image_buffer8::draw_line8(unsigned char val, int startx, int starty, int endx, int endy, const Xform_palette* xform) {
+	if (visual_raster) {
+		const int sx = startx < endx ? 1 : -1, sy = starty < endy ? 1 : -1;
+		const int dx = std::abs(endx-startx), dy = -std::abs(endy-starty);
+		int err = dx+dy;
+		const auto clip=visual_clip();
+		for (int i=0;i<=dx-dy;++i) {
+			visual_raster.fill(val,startx,starty,1,1,clip,xform);
+			if(startx==endx && starty==endy) break;
+			const int e=2*err;
+			if(e>=dy) {err+=dy;startx+=sx;}
+			if(e<=dx) {err+=dx;starty+=sy;}
+		}
+		return;
+	}
+
 	// 16:16 fixed point
 	typedef uint32 fixedu1616;
 
@@ -361,6 +389,8 @@ void Image_buffer8::copy8(
 		const unsigned char* src_pixels,    // Source rectangle pixels.
 		int srcw, int srch,                 // Dimensions of source.
 		int destx, int desty) {
+	if (visual_raster) { visual_raster.copy(src_pixels,destx,desty,srcw,srch,visual_clip()); return; }
+
 	if (!src_pixels) {
 		cerr << "WTF! src_pixels in Image_buffer8::copy8 was 0!" << endl;
 		return;
@@ -391,6 +421,8 @@ void Image_buffer8::copy_hline8(
 		const unsigned char* src_pixels,    // Source rectangle pixels.
 		int                  srcw,          // Width to copy.
 		int destx, int desty) {
+	if (visual_raster) { visual_raster.copy(src_pixels,destx,desty,srcw,1,visual_clip()); return; }
+
 	int srcx = 0;
 	// Constrain to window's space.
 	if (!clip_x(srcx, srcw, destx, desty)) {
@@ -415,6 +447,8 @@ void Image_buffer8::copy_hline_translucent8(
 												   //   (last_translucent -
 												   //    first_translucent + 1).
 ) {
+	if (visual_raster) { visual_raster.copy(src_pixels,destx,desty,srcw,1,visual_clip(),false,nullptr,first_translucent,last_translucent,xforms); return; }
+
 	int srcx = 0;
 	// Constrain to window's space.
 	if (!clip_x(srcx, srcw, destx, desty)) {
@@ -442,6 +476,8 @@ void Image_buffer8::fill_hline_translucent8(
 		int srcw, int destx, int desty,
 		const Xform_palette& xform    // Transform table.
 ) {
+	if (visual_raster) { visual_raster.fill(0,destx,desty,srcw,1,visual_clip(),&xform); return; }
+
 	ignore_unused_variable_warning(val);
 	int srcx = 0;
 	// Constrain to window's space.
@@ -464,6 +500,8 @@ void Image_buffer8::fill_translucent8(
 		int srcw, int srch, int destx, int desty,
 		const Xform_palette& xform    // Transform table.
 ) {
+	if (visual_raster) { visual_raster.fill(0,destx,desty,srcw,srch,visual_clip(),&xform); return; }
+
 	int srcx = 0;
 	int srcy = 0;
 	// Constrain to window's space.
@@ -489,6 +527,8 @@ void Image_buffer8::copy_transparent8(
 		const unsigned char* src_pixels,    // Source rectangle pixels.
 		int srcw, int srch,                 // Dimensions of source.
 		int destx, int desty) {
+	if (visual_raster) { visual_raster.copy(src_pixels,destx,desty,srcw,srch,visual_clip(),true); return; }
+
 	int       srcx      = 0;
 	int       srcy      = 0;
 	const int src_width = srcw;    // Save full source width.
@@ -512,8 +552,36 @@ void Image_buffer8::copy_transparent8(
 	}
 }
 
+void Image_buffer8::paint_visual_rle(int xoff, int yoff, const unsigned char* in, const unsigned char* remap) {
+	const auto clip = visual_clip();
+	for (int header = little_endian::Read2(in); header; header = little_endian::Read2(in)) {
+		const int count = header >> 1;
+		const int x = xoff + static_cast<sint16>(little_endian::Read2(in));
+		const int y = yoff + static_cast<sint16>(little_endian::Read2(in));
+		if (!(header & 1)) {
+			visual_raster.copy(in,x,y,count,1,clip,false,remap);
+			in += count;
+		} else {
+			for(int n=0;n<count;) {
+				const int code=Read1(in), len=code>>1;
+				if (!len || len>count-n) return; // malformed RLE safety
+				if(code&1) {
+					const auto v=Read1(in);
+					visual_raster.fill(remap?remap[v]:v,x+n,y,len,1,clip);
+				} else {
+					visual_raster.copy(in,x+n,y,len,1,clip,false,remap);
+					in+=len;
+				}
+				n+=len;
+			}
+		}
+	}
+}
+
 // Slightly Optimized RLE Painter
 void Image_buffer8::paint_rle(int xoff, int yoff, const unsigned char* inptr) {
+	if (visual_raster) { paint_visual_rle(xoff,yoff,inptr,nullptr); return; }
+
 	const uint8* in = inptr;
 	int          scanlen;
 	const int    right  = clipx + clipw;
@@ -670,6 +738,8 @@ void Image_buffer8::paint_rle(int xoff, int yoff, const unsigned char* inptr) {
 
 // Slightly Optimized RLE Painter
 void Image_buffer8::paint_rle_remapped(int xoff, int yoff, const unsigned char* inptr, const unsigned char*& trans) {
+	if (visual_raster) { paint_visual_rle(xoff,yoff,inptr,trans); return; }
+
 	const uint8* in = inptr;
 	int          scanlen;
 	const int    right  = clipx + clipw;

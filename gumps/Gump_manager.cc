@@ -792,7 +792,11 @@ bool Gump_manager::double_clicked(
  *  Output: true if handled here.
  */
 bool Gump_manager::handle_kbd_event(void* ev) {
-	return kbd_focus ? kbd_focus->handle_kbd_event(ev) : false;
+	if (!kbd_focus) return false;
+	// Gump keyboard handlers may synchronously animate a page or enter
+	// a modal prompt, just like the original mouse button callbacks.
+	Image_window::Immediate_presentation immediate(gwin->get_win());
+	return kbd_focus->handle_kbd_event(ev);
 }
 
 /*
@@ -1066,6 +1070,7 @@ bool Gump_manager::do_modal_gump(
 		Mouse::Mouse_shapes shape,    // Mouse shape to use.
 		Paintable*          paint     // Paint this over everything else.
 ) {
+	Image_window::Immediate_presentation immediate(gwin->get_win());
 	modal_gump_count++;
 
 	//  Game_window *gwin = Game_window::get_instance();
@@ -1133,7 +1138,8 @@ bool Gump_manager::do_modal_gump(
 	gwin->paint();
 	gwin->show(true);
 	// Resume the game
-	gwin->get_tqueue()->resume(SDL_GetTicks());
+	Game::set_ticks(static_cast<uint32>(SDL_GetTicks()));
+	gwin->get_tqueue()->resume(Game::get_ticks());
 
 	modal_gump_count--;
 	if (touchui != nullptr) {

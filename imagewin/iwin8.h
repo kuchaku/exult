@@ -40,7 +40,7 @@ class GammaTable;
  *  Here's an 8-bit color-depth window (faster than the generic).
  */
 class Image_window8 : public Image_window {
-	unsigned char  colors[768];    // Palette.
+	unsigned char  colors[768]{};    // Palette.
 	Image_buffer8* ib8;            // Cast to 8-bit buffer.
 
 	static GammaTable<unsigned char> GammaRed;

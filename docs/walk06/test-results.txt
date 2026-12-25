@@ -1,0 +1,8 @@
+PASS: SI 1024-1035, imported shapes, invalid IDs, 16384 unique cache keys, party fallback independent of NPC toggle
+PASS 176 provided reference poses: reindexed palette, same indices with different palette, mirroring, padding, changed-pixel rejection; single/double VGA palette parsing
+PASS: settings round trip, complete-file validation, all 24 default bands, custom rates, toggles.
+WALK03: invalid settings; retaining previous settings
+PASS: live config reload, master toggle, graphics revision and malformed-file fallback.
+PASS: actual accepted-walk flag, transport exclusion, phase continuity, stationary fallback, 8-frame subdivision.
+PASS: contact/standing anchor geometry, reflected/mirrored weapon grips, directional passing bias, native NPC head registration.
+PASS: centered cell padding preserves weapon placement.

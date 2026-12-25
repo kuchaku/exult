@@ -1,0 +1,41 @@
+=== test_visual_motion ===
+PASS: endpoints, monotonic signed motion, early retarget, independent actors, camera agreement, tick wrap, cache invalidation and snap.
+=== test_presentation_clock ===
+PASS 2 game updates/s, 30 presentations/s; no reversing camera
+PASS 5 game updates/s, 30 presentations/s; no reversing camera
+PASS 20 game updates/s, 30 presentations/s; no reversing camera
+PASS 2 game updates/s, 60 presentations/s; no reversing camera
+PASS 5 game updates/s, 60 presentations/s; no reversing camera
+PASS 20 game updates/s, 60 presentations/s; no reversing camera
+PASS missed presentation deadlines skipped, never replayed
+=== test_one ===
+PASS 2 Hz gameplay: monotonic motion, zero camera/actor wobble, display-independent source samples
+PASS 5 Hz gameplay: monotonic motion, zero camera/actor wobble, display-independent source samples
+PASS 20 Hz gameplay: monotonic motion, zero camera/actor wobble, display-independent source samples
+PASS exact rational deadlines, no duplicate presents, confirmed next-action duration
+=== test_sync_policy ===
+PASS 50 Hz -> interval 1 -> 50 synchronized presents/s; 100 Hz logic and monotonic 2/5/20 Hz motion
+PASS 59.94 Hz -> interval 1 -> 59.94 synchronized presents/s; 100 Hz logic and monotonic 2/5/20 Hz motion
+PASS 60 Hz -> interval 1 -> 60 synchronized presents/s; 100 Hz logic and monotonic 2/5/20 Hz motion
+PASS 75 Hz -> interval 1 -> 75 synchronized presents/s; 100 Hz logic and monotonic 2/5/20 Hz motion
+PASS 119.88 Hz -> interval 2 -> 59.94 synchronized presents/s; 100 Hz logic and monotonic 2/5/20 Hz motion
+PASS 120 Hz -> interval 2 -> 60 synchronized presents/s; 100 Hz logic and monotonic 2/5/20 Hz motion
+PASS 144 Hz -> interval 2 -> 72 synchronized presents/s; 100 Hz logic and monotonic 2/5/20 Hz motion
+PASS 165 Hz -> interval 2 -> 82.5 synchronized presents/s; 100 Hz logic and monotonic 2/5/20 Hz motion
+PASS 180 Hz -> interval 3 -> 60 synchronized presents/s; 100 Hz logic and monotonic 2/5/20 Hz motion
+PASS 240 Hz -> interval 4 -> 60 synchronized presents/s; 100 Hz logic and monotonic 2/5/20 Hz motion
+PASS display timestamp cannot precede committed modal-return tick, including wrap
+PASS long stall skips backlog, not seconds of catch-up
+=== test_formation_follow_distance ===
+PASS: 32 formed slot/heading cases. Original independent follow queues needless inward movement for slots 2 and 5 ONLY. Corrected code queues none, and genuinely distant actors still follow. Nonformation thresholds unchanged.
+=== test_glide_video_layout ===
+PASS: 43200 viewport, scale, and fill combinations; baseline and explicit layout checks
+=== test_carpet_lift ===
+PASS: script cadence, separate 10ms heartbeat rounding, ten lifts and ten descents with nine synchronized segment samples, no mid-step stop, 39300 samples; invalid and conditional waits ignored.
+=== test_visual_raster ===
+PASS: nearest indexed copy, exact 1/4 pixel phase, clipping/canaries, transparency and palette-table transforms
+PASS: stationary foreground under a moving fractional camera
+Synthetic 320x200 4x raster plus 50 32x40 blits: 1.82463 ms/frame (host CPU only)
+FIXED min close-path gap 210 ms, 10 one-tile moves in 2 sec
+PASS: cadence, no-input stop, first/second step collisions, long-route two-step batching
+PASS: manual callback deadline bounds, single entry recovery, nested pause and chronological stable queue ordering

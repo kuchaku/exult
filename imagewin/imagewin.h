@@ -410,6 +410,25 @@ protected:
 	struct SDL_Texture* screen_texture_a;    // What gets drawn to the screen by SDL. The is the accumulation of all updates to
 											 // screen_texture and contains the current full frame being displayed
 
+	// Point presentation needs only the native world texture. No desktop-sized
+	// CPU scaler, no second world cache. It is retained until the world changes.
+	bool native_point_path = false;
+	// Requested settings are retained independently of the resolved Auto area.
+	int requested_display_width = 960, requested_display_height = 600;
+	int requested_game_width = 320, requested_game_height = 200;
+	SDL_FRect world_dest{};
+
+	// One world texture; raster scale is independent of desktop size.
+	SDL_Surface* visual_surface = nullptr;
+	int native_raster_scale = 1, uploaded_raster_scale = 1;
+	bool visual_raster_active = false, visual_raster_ready = false;
+	bool native_point_ready = false;
+	bool hardware_sync = false;
+	int active_sync_interval = -1;
+	unsigned int sync_display_id = 0;
+	double sync_refresh_hz = 0;
+	bool draw_native_point(bool upload_world, bool present);
+
 	// Update screen_texture_a with the dirtyRect changes made to screen_texture and render fullRect of screen_texture_a
 	void UpdateRect(SDL_FRect* dirtyRect, SDL_FRect* fullRect, bool for_screenshot, bool already_updated = false);
 
@@ -693,7 +712,7 @@ public:
 	// Create a compatible image buffer.
 	std::unique_ptr<Image_buffer> create_buffer(int w, int h);
 	// Resize event occurred.
-	void resized(
+	bool resized(
 			unsigned int neww, unsigned int newh, bool newfs, unsigned int newgw, unsigned int newgh, int newsc,
 			int newscaler = point, FillMode fmode = AspectCorrectCentre, int fillsclr = point);
 
@@ -703,6 +722,41 @@ public:
 
 	// Repaint rectangle.
 	void show(int x, int y, int w, int h);
+
+	// Only valid when the caller knows the world has not changed. The cursor
+	// already owns its own layer, so present the retained world and layers.
+	bool begin_visual_raster();
+	void end_visual_raster();
+	void invalidate_visual_raster() { visual_raster_ready = false; }
+	bool has_refined_world() const { return visual_raster_ready; }
+	void set_visual_raster_phase(double x, double y);
+	// One owner during the ordinary game loop. All other draw requests
+	// mark the retained world dirty without swapping an intermediate frame.
+	bool game_frame_owned = false;
+	bool pending_world_upload = false;
+	bool has_pending_world_upload() const { return pending_world_upload; }
+	void set_game_frame_owned(bool on) { game_frame_owned = on; }
+	class Immediate_presentation {
+		Image_window* win;
+		bool was_owned;
+	public:
+		explicit Immediate_presentation(Image_window* i) : win(i), was_owned(i->game_frame_owned) {
+			win->game_frame_owned = false;
+		}
+		~Immediate_presentation() { win->game_frame_owned = was_owned; }
+	};
+	bool present_game_frame(bool repaint);
+	void refresh_display_sync();
+	bool display_sync_statistics(std::uint32_t& present_count, std::uint32_t& refresh_count) const;
+	bool hardware_display_sync() const { return hardware_sync; }
+	int sync_interval() const { return active_sync_interval; }
+	double sync_target_hz() const {
+		return hardware_sync && active_sync_interval > 0
+			? (sync_refresh_hz > 0 ? sync_refresh_hz / active_sync_interval : 60.0) : 60.0;
+	}
+	bool present_cursor_only() {
+		return !game_frame_owned && native_point_path && native_point_ready && !scene_mode && draw_native_point(false, true);
+	}
 
 	void toggle_fullscreen();
 

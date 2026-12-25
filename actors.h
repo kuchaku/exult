@@ -39,6 +39,7 @@ class Schedule;
 class Schedule_change;
 class Monster_info;
 class Monster_actor;
+namespace walk03 { struct Attachment; }
 class Weapon_info;
 class Dead_body;
 class Npc_timer_list;
@@ -113,7 +114,7 @@ protected:
 	static Frames_sequence* npc_frames[4];
 	Frames_sequence**       frames;
 	// Draw weapon in hand
-	void          paint_weapon();
+	void          paint_weapon(const walk03::Attachment* visual = nullptr);
 	unsigned char schedule_type;       // Schedule type (Schedule_type).
 	Tile_coord    schedule_loc;        // Location (x,y) of Shedule
 	Tile_coord    old_schedule_loc;    // Location (x,y) of old Shedule
@@ -183,7 +184,7 @@ public:
 	int  get_effective_weapon_shape() const;    // For displaying casting frames.
 	bool add_dirty(bool figure_rect = false);
 	void change_frame(int frnum) override;    // Change frame & set to repaint.
-	bool figure_weapon_pos(int& weapon_x, int& weapon_y, int& weapon_frame);
+	bool figure_weapon_pos(int& weapon_x, int& weapon_y, int& weapon_frame, const walk03::Attachment* visual = nullptr);
 	void say_hunger_message();
 	void use_food();    // Decrement food level.
 	// Increment/decrement temperature.

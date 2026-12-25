@@ -1,0 +1,464 @@
+--- a/actors.cc
++++ b/actors.cc
+@@ -2116,8 +2116,17 @@
+             get_shapefile() == SF_SHAPES_VGA) {
+             const int stock = get_framenum() & 15;
+             if (phase >= 0 && walk02::eligible(npc_num == 0, stock, step_index)) {
++                bool humanoid = get_info().get_shape_class() == Shape_info::human;
++                // Selectable Avatar skins can have copied/variant shape info.
++                // Certify the live skin (not arbitrary polymorphs) explicitly.
++                if (!humanoid && npc_num == 0 && !get_flag(Obj_flags::polymorph)) {
++                    const auto* skin = Shapeinfo_lookup::GetSkinInfoSafe(this);
++                    const auto* base = Shapeinfo_lookup::GetBaseAvInfo(get_type_flag(tf_sex));
++                    humanoid = (skin && (get_shapenum() == skin->shape_num || get_shapenum() == skin->naked_shape))
++                        || (base && get_shapenum() == base->shape_num);
++                }
+                 visual = walk03::frame(get_shapenum(), get_framenum() & 48, phase, GAME_BG,
+-                        get_info().get_shape_class() == Shape_info::human, npc_num == 0 || party_id >= 0);
++                        humanoid, npc_num == 0 || party_id >= 0);
+                 // Don't display a replacement body with an invalid grip if a
+                 // native weapon would have been visible in the stock pose.
+                 if (visual.body && spots[lhand]) {
+--- a/gamerend.cc
++++ b/gamerend.cc
+@@ -24,9 +24,9 @@
+ #endif
+ 
+ #include "gamerend.h"
+-#include "formation_depth.h"
+-#include "party.h"
+-#include "schedule.h"
++#include "world_depth_order.h"
++#include <unordered_map>
++#include <unordered_set>
+ 
+ #include "Gump.h"
+ #include "Gump_manager.h"
+@@ -197,42 +197,6 @@
+  *  Output: # light-sources found.
+  */
+ 
+-// A per-render graph, never written into the world's logical dependencies.
+-// Keep a scoped pointer because the renderer's existing recursive entry
+-// points do not carry a paint context.
+-static thread_local const Formation_depth<Game_object>* active_formation_depth = nullptr;
+-struct Formation_depth_scope {
+-	Formation_depth<Game_object> graph;
+-	const Formation_depth<Game_object>* previous = active_formation_depth;
+-	explicit Formation_depth_scope(Game_window* win) {
+-		active_formation_depth = &graph;
+-		if (!win->walk_in_formation || win->in_combat() || win->get_moving_barge()
+-			|| !win->get_main_actor() || !walk03::runtime().settings.enabled) return;
+-		std::vector<std::pair<Actor*,TileRect>> members;
+-		for (int i = -1; i < win->get_party_man()->get_count(); ++i) {
+-			auto* actor = win->get_party_man()->get_actor(i);
+-			if (!actor || actor->get_map() != win->get_map() || actor->is_dead()
+-				|| actor->get_flag(Obj_flags::asleep) || (actor->get_framenum() & 15) > 2
+-				|| actor->get_lift() >= win->get_render_skip_lift()) continue;
+-			if (i >= 0 && actor->get_schedule_type() != Schedule::follow_avatar) continue;
+-			auto* shape = actor->get_shape();
+-			if (!shape) continue;
+-			int x,y;
+-			win->get_shape_location(actor,x,y); // Actual sampled visual position.
+-			members.emplace_back(actor,win->get_shape_rect(shape,x,y).enlarge(2));
+-		}
+-		for (size_t i = 0; i < members.size(); ++i) {
+-			for (size_t j = i+1; j < members.size(); ++j) {
+-				const auto& [front,fr] = members[i];
+-				const auto& [back,br] = members[j];
+-				if (front->get_lift() == back->get_lift() && fr.intersects(br))
+-					graph.add(front,back);
+-			}
+-		}
+-	}
+-	~Formation_depth_scope() { active_formation_depth = previous; }
+-};
+-
+ int Game_render::paint_map(
+ 		int x, int y, int w, int h    // Rectangle to cover.
+ ) {
+@@ -240,7 +204,11 @@
+ 	Game_map*      map  = gwin->map;
+ 	Shape_manager* sman = gwin->shape_man;
+ 	render_seq++;    // Increment sequence #.
+-	Formation_depth_scope formation_depth(gwin);
++	// Keep the classic traversal for editor/transport and master-off mode.
++	// Otherwise collect a single world-sprite render queue.
++	std::vector<Game_object*> ordered_roots;
++	auto* collect = walk03::runtime().settings.enabled && !cheat.in_map_editor() && !gwin->get_moving_barge()
++		? &ordered_roots : nullptr;
+ 	gwin->painted = true;
+ 
+ 	const int scrolltx      = gwin->get_render_scrolltx();
+@@ -281,7 +249,7 @@
+ 		const int yoff = Figure_screen_offset(cy, scrollty) - gwin->get_scrollty_lo();
+ 		for (cx = start_chunkx; cx != stop_chunkx; cx = INCR_CHUNK(cx)) {
+ 			const int xoff = Figure_screen_offset(cx, scrolltx) - gwin->get_scrolltx_lo();
+-			paint_chunk_flat_rles(cx, cy, xoff, yoff);
++			paint_chunk_flat_rles(cx, cy, xoff, yoff, collect);
+ 		}
+ 	}
+ 	// Draw the chunk grid in Map editor cheat mode.
+@@ -299,15 +267,16 @@
+ 	const int tmp_stopy = DECR_CHUNK(start_chunky);
+ 	for (cy = start_chunky; cy != stop_chunky; cy = INCR_CHUNK(cy)) {
+ 		for (int dx = start_chunkx, dy = cy; dx != stop_chunkx && dy != tmp_stopy; dx = INCR_CHUNK(dx), dy = DECR_CHUNK(dy)) {
+-			light_sources += paint_chunk_objects(dx, dy);
++			light_sources += paint_chunk_objects(dx, dy, collect);
+ 		}
+ 	}
+ 	for (cx = (start_chunkx + 1) % c_num_chunks; cx != stop_chunkx; cx = INCR_CHUNK(cx)) {
+ 		for (int dx = cx, dy = (stop_chunky - 1 + c_num_chunks) % c_num_chunks; dx != stop_chunkx && dy != tmp_stopy;
+ 			 dx = INCR_CHUNK(dx), dy = DECR_CHUNK(dy)) {
+-			light_sources += paint_chunk_objects(dx, dy);
++			light_sources += paint_chunk_objects(dx, dy, collect);
+ 		}
+ 	}
++	if (collect) paint_sorted_objects(ordered_roots);
+ 	/// Dungeon Blackness (but disable in map editor mode)
+ 	if (static_cast<int>(gwin->in_dungeon) >= gwin->skip_above_actor && !cheat.in_map_editor()) {
+ 		paint_blackness(start_chunkx, start_chunky, stop_chunkx, stop_chunky, gwin->ice_dungeon ? 73 : 0);
+@@ -639,7 +608,7 @@
+ 
+ void Game_render::paint_chunk_flat_rles(
+ 		int cx, int cy,       // Chunk coords (0 - 12*16).
+-		int xoff, int yoff    // Pixel offset of top-of-screen.
++		int xoff, int yoff, std::vector<Game_object*>* sorted    // Pixel offset of top-of-screen.
+ ) {
+ 	ignore_unused_variable_warning(xoff, yoff);
+ 	Game_window*         gwin  = Game_window::get_instance();
+@@ -647,6 +616,10 @@
+ 	Flat_object_iterator next(olist);    // Do flat RLE objects.
+ 	Game_object*         obj;
+ 	while ((obj = next.get_next()) != nullptr) {
++		if (sorted && obj->is_dragable()) {
++			sorted->push_back(obj);
++			continue;
++		}
+ 		gwin->set_visual_raster_phase(obj->get_visual_motion());
+ 		obj->paint();
+ 		gwin->set_visual_raster_phase();
+@@ -660,7 +633,7 @@
+  */
+ 
+ int Game_render::paint_chunk_objects(
+-		int cx, int cy    // Chunk coords (0 - 12*16).
++		int cx, int cy, std::vector<Game_object*>* sorted    // Chunk coords (0 - 12*16).
+ ) {
+ 	Game_object*      obj;
+ 	Game_window*      gwin          = Game_window::get_instance();
+@@ -681,7 +654,9 @@
+ 	Nonflat_object_iterator next(olist);
+ 
+ 	while ((obj = next.get_next()) != nullptr) {
+-		if (obj->render_seq != render_seq) {
++		if (sorted) {
++			if (obj->get_lift() < skip) sorted->push_back(obj);
++		} else if (obj->render_seq != render_seq) {
+ 			paint_object(obj);
+ 		}
+ 	}
+@@ -694,22 +669,62 @@
+  *  Render an object after first rendering any that it depends on.
+  */
+ 
++// Gather the exact native traversal closure first. The postorder provides
++// stable tie-breaking and a safe order for any pre-existing dependency cycle.
++void Game_render::paint_sorted_objects(const std::vector<Game_object*>& roots) {
++	auto* win = Game_window::get_instance();
++	skip = win->get_render_skip_lift();
++	std::unordered_set<Game_object*> seen;
++	std::vector<Game_object*> objects;
++	seen.reserve(roots.size());
++	objects.reserve(roots.size());
++	auto visit = [&](auto&& self, Game_object* obj) -> void {
++		if (!obj || obj->get_lift() >= skip || !seen.insert(obj).second) return;
++		for (auto* dep : obj->get_dependencies()) self(self,dep);
++		objects.push_back(obj);
++	};
++	for (auto* root : roots) visit(visit,root);
++	std::unordered_map<Game_object*,size_t> indices;
++	indices.reserve(objects.size());
++	for (size_t i=0;i<objects.size();++i) indices.emplace(objects[i],i);
++	std::vector<world_depth::Node> nodes;
++	nodes.reserve(objects.size());
++	for (auto* obj : objects) {
++		int x,y;
++		win->get_shape_location(obj,x,y);
++		const auto& info = obj->get_info();
++		const int frame = obj->get_framenum();
++		// A body/held weapon is one sprite group. Loose weapons and ordinary
++		// one-tile items share this same sort. Keep multi-tile/occluding
++		// structures and significant vertical extents under native relations.
++		const bool sprite = obj->as_actor() ||
++			(!info.occludes() && info.get_shape_class()!=Shape_info::building
++			 && info.get_3d_xtiles(frame)<=1 && info.get_3d_ytiles(frame)<=1
++			 && info.get_3d_height()<5);
++		world_depth::Node node{x,y,obj->get_lift(),sprite,{}};
++		for (auto* dep : obj->get_dependencies()) {
++			const auto it=indices.find(dep);
++			if (it!=indices.end()) node.deps.push_back(it->second);
++		}
++		nodes.push_back(std::move(node));
++	}
++	const auto ordering = world_depth::sort(nodes);
++	for (const auto i : ordering.order) paint_object_only(objects[i]);
++	skip = 255;
++}
++
+ void Game_render::paint_object(Game_object* obj) {
+-	const int lift = obj->get_lift();
+-	if (lift >= skip) {
+-		return;
++	if (obj->get_lift() >= skip) return;
++	obj->render_seq = render_seq;
++	for (auto* dep : obj->get_dependencies()) {
++		if (dep && dep->render_seq != render_seq) paint_object(dep);
+ 	}
+-	obj->render_seq                          = render_seq;
+-	const Game_object::Game_object_set& deps = obj->get_dependencies();
+-	for (auto* dep : deps) {
+-		if (dep && dep->render_seq != render_seq &&
+-			(!active_formation_depth || !active_formation_depth->suppressed(obj,dep))) {
+-			paint_object(dep);
+-		}
+-	}
+-	if (active_formation_depth) active_formation_depth->before(obj,[&](Game_object* dep){
+-		if (dep->render_seq != render_seq) paint_object(dep);
+-	});
++	paint_object_only(obj);
++}
++
++void Game_render::paint_object_only(Game_object* obj) {
++	if (obj->get_lift() >= skip) return;
++	obj->render_seq = render_seq;
+ 	auto* gwin = Game_window::get_instance();
+ 	gwin->set_visual_raster_phase(obj->get_visual_motion());
+ 	int bbox_x, bbox_y;
+--- a/gamerend.h
++++ b/gamerend.h
+@@ -22,6 +22,8 @@
+ #ifndef GAMEREND_H
+ #define GAMEREND_H 1
+ 
++#include <vector>
++
+ class Game_object;
+ 
+ /*
+@@ -32,6 +34,8 @@
+ 	int           skip       = 31;    // Set for each render.  We skip
+ 									  //   painting at or above this.
+ 	int bbox_palindex = -1;
++	void paint_object_only(Game_object* obj);
++	void paint_sorted_objects(const std::vector<Game_object*>& roots);
+ 
+ public:
+ 	void paint_terrain_only(int start_chunkx, int start_chunky, int stop_chunkx, int stop_chunky);
+@@ -39,13 +43,13 @@
+ 	int paint_map(int x, int y, int w, int h);
+ 	// Paint "flat" scenery in a chunk.
+ 	void paint_chunk_flats(int cx, int cy, int xoff, int yoff);
+-	void paint_chunk_flat_rles(int cx, int cy, int xoff, int yoff);
++	void paint_chunk_flat_rles(int cx, int cy, int xoff, int yoff, std::vector<Game_object*>* sorted = nullptr);
+ 	//              // Paint blackness in a dungeon
+ 	// void paint_dungeon_black(int cx, int cy, int xoff, int yoff, int
+ 	// index=0);
+ 	// Paint objects in given chunk at
+ 	//   given lift.
+-	int paint_chunk_objects(int cx, int cy);
++	int paint_chunk_objects(int cx, int cy, std::vector<Game_object*>* sorted = nullptr);
+ 	// Paint an obj. after dependencies.
+ 	void paint_object(Game_object* obj);
+ 	// Render dungeon blackness
+--- a/walk03_render.h
++++ b/walk03_render.h
+@@ -6,6 +6,7 @@
+ #include "walk03_pixels.h"
+ #include "walk05_match.h"
+ #include "walk06_shape_key.h"
++#include "walk07_alignment.h"
+ #include "files/U7file.h"
+ #include "fnames.h"
+ #include "shapeid.h"
+@@ -221,16 +222,16 @@
+         return true;
+     }
+     bool build_npc(Cycle& c,int shape,int dir){
+-        if(ShapeID(shape,0).get_num_frames()<19)return false;
++        // The three live native frames are the authority. A fixed frame-count
++        // minimum or 10-bit shape ID would reject valid extended/reflected art.
+         const auto a=native(shape,dir|1),b=native(shape,dir|2),s=native(shape,dir);
+         if(!a.reference||!b.reference||!s.reference)return false;
+-        // Humanoid proportions and a confidently matching head. Avoid replacing
+-        // arbitrary special or monster animation layouts.
++        // Human class/known Avatar is checked by the caller. Keep basic
++        // bounds checks but use a silhouette fallback for weak head colors.
+         for(const auto* n:{&a,&b,&s})if(n->box.h()<12||n->box.h()>70||n->box.w()>n->box.h()*1.6)return false;
+-        const auto ab=head_align(a.raster,b.raster),as=head_align(a.raster,s.raster);
+-        if(ab.score<0.45||as.score<0.45)return false;
++        const auto ab=gait_alignment(a.raster,b.raster),as=gait_alignment(a.raster,s.raster);
+         auto bias=passing_bias(dir);
+-        Point shifts[]={{0,0},{as.shift.x+bias.x,as.shift.y+bias.y},ab.shift,{as.shift.x+bias.x,as.shift.y+bias.y}};
++        Point shifts[]={{0,0},{as.x+bias.x,as.y+bias.y},ab,{as.x+bias.x,as.y+bias.y}};
+         for(int i=0;i<4;++i){
+             const Native& n=i==0?a:i==2?b:s;
+             int frame=dir|(i==0?1:i==2?2:0);
+@@ -272,7 +273,7 @@
+             // Cache the selected custom cycle independently of the automatic
+             // NPC toggle. A custom match remains enabled with NPCs disabled.
+             c.custom=c.count>0;
+-            c.can_auto=!bg||!party;
++            c.can_auto=true;
+             old=cycles.insert_or_assign(k,std::move(c)).first;
+         }
+         auto& cycle=old->second;
+@@ -281,7 +282,7 @@
+             if(!cycle.auto_attempted){
+                 cycle.auto_attempted=true;
+                 const bool ok=build_npc(cycle,shape,dir);
+-                if(!bg&&party_member)std::cout<<"WALK06: SI party shape "<<shape<<"/"<<dir
++                if(party_member)std::cout<<"WALK07: "<<(bg?"BG":"SI")<<" party shape "<<shape<<"/"<<dir
+                     <<(ok?" uses native synthesized cycle":" has no compatible cycle; stock fallback")<<"\n";
+             }
+         }
+--- /dev/null
++++ b/walk07_alignment.h
+@@ -0,0 +1,43 @@
++// WALK07: compatible native humanoid gait registration with a conservative
++// silhouette fallback when exact indexed head matches are weak.
++// SPDX-License-Identifier: GPL-2.0-or-later
++#ifndef EXULT_WALK07_ALIGNMENT_H
++#define EXULT_WALK07_ALIGNMENT_H
++#include "walk03_pixels.h"
++namespace walk03 {
++// Color matching remains preferred for good matches. A weak palette/color
++// score does NOT make an accepted native humanoid walking pose invalid.
++inline Point gait_alignment(const Raster& a,const Raster& b) {
++    auto exact=head_align(a,b);
++    if(exact.score>=0.45)return exact.shift;
++    const auto q=a.bounds(),t=b.bounds();
++    if(!q.valid()||!t.valid())return {};
++    // Compare the masks in the highest portion of the sprites. The limited
++    // relative shift prevents low-confidence matches sliding a body far away.
++    const int rows=std::max(3,std::min(7,std::min(q.h(),t.h())/4));
++    const int qlast=std::min(q.b,q.y+rows-1),tlast=std::min(t.b,t.y+rows-1);
++    const int center_x=std::clamp((q.x+q.r-t.x-t.r)/2,-3,3);
++    const int center_y=std::clamp(q.y-t.y,-3,3);
++    Point best{center_x,center_y};
++    double best_score=-1;
++    for(int dy=-3;dy<=3;++dy)for(int dx=-3;dx<=3;++dx){
++        int overlap=0,total=0;
++        const int left=std::min(q.x,t.x+dx),right=std::max(q.r,t.r+dx);
++        const int top=std::min(q.y,t.y+dy),bottom=std::max(qlast,tlast+dy);
++        for(int y=top;y<=bottom;++y)for(int x=left;x<=right;++x){
++            const bool p=y>=q.y&&y<=qlast&&a.at(x,y)!=255;
++            const bool r=y-dy>=t.y&&y-dy<=tlast&&b.at(x-dx,y-dy)!=255;
++            overlap+=p&&r;total+=p||r;
++        }
++        const double score=total?double(overlap)/total:0;
++        const int effort=std::abs(dx)+std::abs(dy);
++        const int best_effort=std::abs(best.x)+std::abs(best.y);
++        // Prefer modest shifts in ties, rather than a pose-dependent jump.
++        if(score>best_score+1e-9||(std::abs(score-best_score)<1e-9&&effort<best_effort)){
++            best={dx,dy};best_score=score;
++        }
++    }
++    return best;
++}
++}
++#endif
+--- /dev/null
++++ b/world_depth_order.h
+@@ -0,0 +1,91 @@
++// Render-only Y/X order for a native dependency graph.
++// SPDX-License-Identifier: GPL-2.0-or-later
++#ifndef EXULT_WORLD_DEPTH_ORDER_H
++#define EXULT_WORLD_DEPTH_ORDER_H
++#include <algorithm>
++#include <cstddef>
++#include <map>
++#include <numeric>
++#include <queue>
++#include <tuple>
++#include <vector>
++namespace world_depth {
++struct Node {
++    int x,y,lift;
++    bool sprite; // ordinary freely sortable sprite, not structural geometry
++    // Native painter's dependency indices. All nodes are in native paint order.
++    std::vector<size_t> deps;
++};
++struct Result {
++    std::vector<size_t> order;
++    size_t soft_breaks=0,hard_cycles=0;
++};
++// Original native sequence breaks exact screen-coordinate ties. Primary Y,
++// secondary X, both increasing from back to front.
++inline auto key(const std::vector<Node>& nodes,size_t i){
++    return std::make_tuple(nodes[i].y,nodes[i].x,i);
++}
++inline bool same_position(const Node& a,const Node& b){return a.x==b.x&&a.y==b.y;}
++inline Result sort(const std::vector<Node>& nodes){
++    const size_t n=nodes.size();
++    struct Edge{size_t to;bool hard;};
++    std::vector<std::vector<Edge>> outgoing(n);
++    std::vector<size_t> all(n,0),hard(n,0);
++    auto edge=[&](size_t from,size_t to,bool fixed){
++        if(from>=n||to>=n||from==to)return;
++        outgoing[from].push_back({to,fixed});
++        ++all[to];if(fixed)++hard[to];
++    };
++    // Preserve the engine's native dependencies involving structural bounds,
++    // elevation, or exact coordinate ties. Replace only ordinary same-plane
++    // sprite relations: their NEW interpolated coordinates are the authority.
++    for(size_t to=0;to<n;++to)for(size_t from:nodes[to].deps){
++        if(from>=n||from==to)continue;
++        const auto& a=nodes[from];const auto& b=nodes[to];
++        if(a.sprite&&b.sprite&&a.lift==b.lift&&!same_position(a,b))continue;
++        edge(from,to,true);
++    }
++    std::vector<size_t> sequence(n);std::iota(sequence.begin(),sequence.end(),0);
++    std::sort(sequence.begin(),sequence.end(),[&](size_t a,size_t b){return key(nodes,a)<key(nodes,b);});
++    // One chain per lift guarantees Y/X order of all ordinary sprites, not
++    // just party members. O(N) soft constraints instead of O(N^2) pair tests.
++    std::map<int,size_t> last;
++    for(size_t i:sequence)if(nodes[i].sprite){
++        auto it=last.find(nodes[i].lift);
++        if(it!=last.end())edge(it->second,i,false);
++        last[nodes[i].lift]=i;
++    }
++    auto later=[&](size_t a,size_t b){return key(nodes,a)>key(nodes,b);};
++    std::priority_queue<size_t,std::vector<size_t>,decltype(later)> ready(later),hard_ready(later);
++    for(size_t i=0;i<n;++i){if(!all[i])ready.push(i);if(!hard[i])hard_ready.push(i);}
++    std::vector<unsigned char> drawn(n,0);
++    Result out;out.order.reserve(n);
++    size_t fallback=0;
++    while(out.order.size()<n){
++        while(!ready.empty()&&drawn[ready.top()])ready.pop();
++        while(!hard_ready.empty()&&drawn[hard_ready.top()])hard_ready.pop();
++        size_t i;
++        if(!ready.empty()){i=ready.top();ready.pop();}
++        else if(!hard_ready.empty()){
++            // Cycle/conflict with structural constraints: release a soft Y/X
++            // edge only. Do not draw an actor through a wall to satisfy Y.
++            i=hard_ready.top();hard_ready.pop();++out.soft_breaks;
++        }else{
++            // The original dependency graph can itself be cyclic. It already
++            // breaks cycles with visited-before-recursion; preserve its
++            // deterministic native paint order here instead of hanging.
++            while(fallback<n&&drawn[fallback])++fallback;
++            i=fallback;++out.hard_cycles;
++        }
++        if(drawn[i])continue;
++        drawn[i]=1;out.order.push_back(i);
++        for(auto [to,fixed]:outgoing[i]){
++            if(drawn[to])continue;
++            if(fixed&&--hard[to]==0)hard_ready.push(to);
++            if(--all[to]==0)ready.push(to);
++        }
++    }
++    return out;
++}
++}
++#endif

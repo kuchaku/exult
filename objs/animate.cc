@@ -561,6 +561,7 @@ void Wiggle_animator::handle_event(
 	t.ty += -deltay + newdy;
 	deltax = newdx;
 	deltay = newdy;
+	obj->set_visual_move_interval(delay);
 	obj->Game_object::move(t.tx, t.ty, t.tz);
 	// Add back to queue for next time.
 	if (animating) {

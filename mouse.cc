@@ -45,6 +45,7 @@
 #include "fnames.h"
 #include "gamewin.h"
 #include "mouse.h"
+#include <cmath>
 #include "schedule.h" /* To get Schedule::combat */
 #include "ucsched.h"
 
@@ -256,6 +257,22 @@ void Mouse::position_mouse_layer() {
 	gwin->layer_set_dest(mouse_layer, dx, dy, static_cast<int>(layer_w * sx), static_cast<int>(layer_h * sy));
 }
 
+// Main-loop presentation samples the actual desktop cursor in display
+// coordinates. Logical mouse coordinates remain on the original tile grid.
+bool Mouse::refresh_display_position() {
+	if (mouse_layer < 0 || use_touch_input || gwin->get_fastmouse()) return false;
+	SDL_Window* window = iwin->get_screen_window();
+	if (SDL_GetMouseFocus() != window) return false;
+	SDL_Renderer* renderer = SDL_GetRenderer(window);
+	float cx, cy, sx, sy;
+	SDL_GetMouseState(&cx, &cy);
+	if (!renderer || !SDL_RenderCoordinatesFromWindow(renderer, cx, cy, &cx, &cy)) return false;
+	get_pointer_scale(sx, sy);
+	gwin->layer_set_dest(mouse_layer, int(std::lround(cx - hot_x * sx)), int(std::lround(cy - hot_y * sy)),
+		int(layer_w * sx), int(layer_h * sy));
+	return true;
+}
+
 /*
  *  Show the mouse.
  */
@@ -272,7 +289,7 @@ void Mouse::show(unsigned char* trans) {
 	if (cur_framenum != last_layer_frame || trans != last_layer_trans) {
 		draw_cursor_to_layer(trans);
 	}
-	position_mouse_layer();
+	if (!refresh_display_position()) position_mouse_layer();
 	gwin->layer_set_visible(mouse_layer, true);
 	onscreen = true;
 }
@@ -383,6 +400,7 @@ void Mouse::set_location(
  */
 
 void Mouse::flash_shape(Mouse_shapes flash) {
+	Image_window::Immediate_presentation immediate(iwin);
 	const Mouse_shapes saveshape = get_shape();
 	hide();
 	set_shape(flash);

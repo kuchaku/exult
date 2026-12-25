@@ -66,6 +66,10 @@ Boston, MA  02111-1307, USA.
 #	endif
 #endif    // __GNUC__
 #include <SDL3/SDL.h>
+#include "../sync_policy.h"
+#if defined(_WIN32)
+#include <dxgi1_2.h>
+#endif
 #ifdef __GNUC__
 #	pragma GCC diagnostic pop
 #endif    // __GNUC__
@@ -76,6 +80,8 @@ using std::cerr;
 using std::cout;
 using std::endl;
 using std::exit;
+
+#include "glide_video_layout.h"
 
 #define SCALE_BIT(factor) (1 << ((factor) - 1))
 
@@ -435,7 +441,7 @@ void Image_window::static_init() {
 
 	/* Get available fullscreen/hardware modes */
 	SDL_DisplayMode** modes = SDL_GetFullscreenDisplayModes(SDL_GetPrimaryDisplay(), nullptr);
-	for (int j = 0; modes[j]; j++) {
+	for (int j = 0; modes && modes[j]; j++) {
 		const Resolution res                          = {modes[j]->w, modes[j]->h};
 		p_resolutions[(res.width << 16) | res.height] = res;
 	}
@@ -569,27 +575,20 @@ Image_window::~Image_window() {
  *   Create the surface.
  */
 void Image_window::create_surface(unsigned int w, unsigned int h) {
+	// Keep the one GLIDE raster in every mode. Scaling and layout are
+	// presentation choices, not alternate world renderers.
+	requested_display_width = int(w);
+	requested_display_height = int(h);
+	requested_game_width = game_width;
+	requested_game_height = game_height;
+	scale = std::clamp(scale, 1, 16);
+	if (scaler != bilinear) scaler = point;
+	if (fill_scaler != bilinear) fill_scaler = point;
 	uses_palette = true;
 	free_surface();
 
-	if (!Scalers[fill_scaler].arb && fill_scaler != SDLScaler) {
-		if (Scalers[scaler].arb || scaler == SDLScaler) {
-			fill_scaler = scaler;
-		} else {
-			fill_scaler = point;
-		}
-	}
-
-	get_draw_dims(w, h, scale, fill_mode, game_width, game_height, inter_width, inter_height);
-	saved_game_height = game_height;
-	saved_game_width  = game_width;
-	if (!try_scaler(w, h)) {
-		// Try fallback to point scaler if it failed, if it doesn't work, we
-		// probably can't run
-		scaler = point;
-		if (!try_scaler(w, h)) {
-			throw exult_exception("Failed to creat Display Sorfaces");
-		}
+	if (!create_scale_surfaces(int(w), int(h), 32)) {
+		throw exult_exception("Failed to create GLIDE video surfaces");
 	}
 
 	ibuf->width  = draw_surface->w;
@@ -601,11 +600,12 @@ void Image_window::create_surface(unsigned int w, unsigned int h) {
 	// Update line size in words.
 	ibuf->line_width = draw_surface->pitch / ibuf->pixel_size;
 	// Offset it set to the top left pixel if the game window
-	ibuf->offset_x = (get_full_width() - get_game_width()) / 2;
-	ibuf->offset_y = (get_full_height() - get_game_height()) / 2;
+	ibuf->offset_x = (get_full_width() - game_width) / 2;
+	ibuf->offset_y = (get_full_height() - game_height) / 2;
 	ibuf->bits     = static_cast<unsigned char*>(draw_surface->pixels) - get_start_x() - get_start_y() * ibuf->line_width;
 	// Scaler guardband is in effect
 	ibuf->bits += guard_band + ibuf->line_width * guard_band;
+	ibuf->clear_clip();
 }
 
 /*
@@ -614,50 +614,52 @@ void Image_window::create_surface(unsigned int w, unsigned int h) {
  */
 
 bool Image_window::create_scale_surfaces(int w, int h, int bpp) {
-	int    hwdepth = bpp;
-	uint32 flags   = SDL_WINDOW_HIGH_PIXEL_DENSITY;
-	hwdepth        = Get_best_bpp(w, h, hwdepth);
-	if (!hwdepth) {
-		return false;
+	(void)bpp;
+	if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return false;
+	// Keep the same renderer and window. Only its size/mode and textures
+	// change, so D3D11 and all SDL layer handles survive menu previews.
+	if (!screen_window) {
+		screen_window = SDL_CreateWindow("", w, h, SDL_WINDOW_HIGH_PIXEL_DENSITY);
+		if (!screen_window) return false;
 	}
-
-	if (screen_window != nullptr) {
-		SDL_SetWindowSize(screen_window, w, h);
-#if 0
-		{
-			SDL_DisplayMode closest_mode;
-			// This does not appear to have any effect
-			if (SDL_GetClosestFullscreenDisplayMode(
-						SDL_GetPrimaryDisplay(), w, h, 0.0, true,
-						&closest_mode)) {
-				SDL_SetWindowFullscreenMode(screen_window, &closest_mode);
-			}
+	const bool was_fullscreen = (SDL_GetWindowFlags(screen_window) & SDL_WINDOW_FULLSCREEN) != 0;
+	const auto display_id = SDL_GetDisplayForWindow(screen_window);
+	const auto* desktop = SDL_GetDesktopDisplayMode(display_id);
+	const auto* active_mode = SDL_GetWindowFullscreenMode(screen_window);
+	int old_window_w = 0, old_window_h = 0;
+	SDL_GetWindowSize(screen_window, &old_window_w, &old_window_h);
+	const bool desktop_requested = desktop && desktop->w == w && desktop->h == h;
+	const bool same_mode = was_fullscreen == fullscreen && (
+		fullscreen ? (desktop_requested ? active_mode == nullptr
+			: active_mode && active_mode->w == w && active_mode->h == h)
+		: old_window_w == w && old_window_h == h);
+	// Editing only the viewport, fill, or filter never changes video modes.
+	if (!same_mode) {
+		if (was_fullscreen
+			&& (!SDL_SetWindowFullscreen(screen_window, false) || !SDL_SyncWindow(screen_window))) return false;
+		if (fullscreen) {
+			// Desktop resolution retains the original borderless path.
+			// Other advertised modes use the monitor's real fullscreen mode.
+			SDL_DisplayMode mode{};
+			if (desktop && !desktop_requested) {
+				if (!SDL_GetClosestFullscreenDisplayMode(display_id, w, h, 0, true, &mode)
+					|| !SDL_SetWindowFullscreenMode(screen_window, &mode)) return false;
+			} else if (!SDL_SetWindowFullscreenMode(screen_window, nullptr)) return false;
+			if (!SDL_SetWindowFullscreen(screen_window, true)) return false;
+		} else {
+			if (!SDL_SetWindowFullscreenMode(screen_window, nullptr)
+				|| !SDL_SetWindowSize(screen_window, w, h)) return false;
+			SDL_SetWindowPosition(screen_window, SDL_WINDOWPOS_CENTERED_DISPLAY(display_id),
+				SDL_WINDOWPOS_CENTERED_DISPLAY(display_id));
 		}
-#endif
-		SDL_SetWindowFullscreen(screen_window, fullscreen);
-	} else {
-		screen_window = SDL_CreateWindow("", w, h, flags);
-#if 0
-		{
-			SDL_DisplayMode closest_mode;
-			// This does not appear to have any effect
-			if (SDL_GetClosestFullscreenDisplayMode(
-						SDL_GetPrimaryDisplay(), w, h, 0.0, true,
-						&closest_mode)) {
-				SDL_SetWindowFullscreenMode(screen_window, &closest_mode);
-			}
-		}
-#endif
-		SDL_SetWindowFullscreen(screen_window, fullscreen);
+		if (!SDL_SyncWindow(screen_window)) return false;
 	}
-	if (screen_window == nullptr) {
-		cout << "Couldn't create window: " << SDL_GetError() << std::endl;
-	}
-	std::string gpu_mode;
-	config->value("config/video/scalefx_gpu", gpu_mode, "auto");
-	config->value("config/video/scaler_gpu", gpu_mode, gpu_mode);
-	scaler_gpu_enabled      = gpu_mode != "no" && gpu_mode != "off" && gpu_mode != "0";
+	scaler_gpu_enabled = false;
 	scaler_gpu_world_failed = false;
+	native_point_path = true; // Never select the old CPU world scaler.
+	native_point_ready = false;
+	visual_raster_ready = false;
+
 	if (screen_renderer == nullptr) {
 #if SDL_VERSION_ATLEAST(3, 4, 0)
 		const char* requested_driver = SDL_GetHint(SDL_HINT_RENDER_DRIVER);
@@ -686,64 +688,45 @@ bool Image_window::create_scale_surfaces(int w, int h, int bpp) {
 		}
 #endif
 		if (!screen_renderer) {
-			screen_renderer = SDL_CreateRenderer(screen_window, nullptr);
+			#if defined(_WIN32)
+			screen_renderer = SDL_CreateRenderer(screen_window, "direct3d11");
+#endif
+			if (!screen_renderer) screen_renderer = SDL_CreateRenderer(screen_window, nullptr);
 		}
 	}
-	if (screen_renderer == nullptr) {
+	if (!screen_renderer) {
 		cout << "Couldn't create renderer: " << SDL_GetError() << std::endl;
+		return false;
 	}
-	int vsync = 1;
-	config->value("config/video/vsync", vsync, vsync);
-	SDL_SetRenderVSync(screen_renderer, vsync);
-
-	SDL_DisplayID original_displayID = SDL_GetDisplayForWindow(screen_window);
-
-	if (fullscreen) {
-		int dw;
-		int dh;
-		// with HighDPi this returns the higher resolutions
-		SDL_GetCurrentRenderOutputSize(screen_renderer, &dw, &dh);
-#ifdef SIMULATE_HIDPI
-		constexpr float simulated = SIMULATE_HIDPI + 0.f;
-		if (simulated && dw == w && dh == h) {
-			dw = w * simulated;
-			dh = h * simulated;
-		}
-#endif
-#ifdef SDL_PLATFORM_IOS
-		SDL_GetWindowSizeInPixels(screen_window, &dw, &dh);
-#endif
-		w                            = dw;
-		h                            = dh;
-		const Resolution res         = {w, h};
-		p_resolutions[(w << 16) | h] = res;
-		// getting new native scale when highdpi is active
-		int sw;
-		SDL_GetWindowSize(screen_window, &sw, nullptr);
-		nativescale = float(dw) / sw;
-		// high resolution fullscreen needs this to make the whole screen
-		// available
-		SDL_SetRenderLogicalPresentation(screen_renderer, w, h, SDL_LOGICAL_PRESENTATION_LETTERBOX);
-	} else {
-		// make sure the window has the right dimensions
-		SDL_SetWindowSize(screen_window, w, h);
-		// center the window on the screen
-		SDL_SetWindowPosition(
-				screen_window, SDL_WINDOWPOS_CENTERED_DISPLAY(original_displayID),
-				SDL_WINDOWPOS_CENTERED_DISPLAY(original_displayID));
-		SDL_SetRenderLogicalPresentation(screen_renderer, w, h, SDL_LOGICAL_PRESENTATION_LETTERBOX);
-	}
-	display_width  = w;
+	// SDL may change the output size when fullscreen or DPI changes.
+	// Compute Auto and the destination only AFTER the window is synchronized.
+	int actual_w = w, actual_h = h;
+	if (!SDL_GetRenderOutputSize(screen_renderer, &actual_w, &actual_h)
+		|| actual_w <= 0 || actual_h <= 0) return false;
+	int logical_w = 0;
+	SDL_GetWindowSize(screen_window, &logical_w, nullptr);
+	nativescale = logical_w > 0 ? float(actual_w) / logical_w : 1.0f;
+	w = actual_w;
+	h = actual_h;
+	if (!SDL_SetRenderLogicalPresentation(screen_renderer, w, h, SDL_LOGICAL_PRESENTATION_LETTERBOX))
+		return false;
+	display_width = w;
 	display_height = h;
-
-	// Do an initial draw/fill
+	const auto layout = glide_video::layout(w, h, requested_game_width, requested_game_height, scale, fill_mode);
+	game_width = saved_game_width = layout.game_w;
+	game_height = saved_game_height = layout.game_h;
+	inter_width = game_width * scale;
+	inter_height = game_height * scale;
+	world_dest = {float(layout.x), float(layout.y), float(layout.w), float(layout.h)};
+	// The real monitor may have changed refresh rate. Reconfirm GLIDE06 sync.
+	active_sync_interval = -1;
+	refresh_display_sync();
+	const int vsync = active_sync_interval;
 	SDL_SetRenderDrawColor(screen_renderer, 0, 0, 0, 255);
-	SDL_RenderClear(screen_renderer);
-	// Clear screen_texture_a too
-	SDL_SetRenderTarget(screen_renderer, screen_texture_a);
-	SDL_RenderClear(screen_renderer);
 	SDL_SetRenderTarget(screen_renderer, nullptr);
+	SDL_RenderClear(screen_renderer);
 	SDL_RenderPresent(screen_renderer);
+
 	int    sbpp;
 	Uint32 sRmask;
 	Uint32 sGmask;
@@ -751,10 +734,21 @@ bool Image_window::create_scale_surfaces(int w, int h, int bpp) {
 	Uint32 sAmask;
 	SDL_GetMasksForPixelFormat(desktop_displaymode.format, &sbpp, &sRmask, &sGmask, &sBmask, &sAmask);
 
+	const int draw_width = inter_width / scale + 2 * guard_band;
+	const int draw_height = inter_height / scale + 2 * guard_band;
 	if (screen_texture == nullptr) {
-		screen_texture = SDL_CreateTexture(
-				screen_renderer, desktop_displaymode.format, SDL_TEXTUREACCESS_STREAMING,
-				std::max(inter_width, w) + 2 * guard_band * scale, std::max(inter_height, h) + 2 * guard_band * scale);
+		// Four samples across a native pixel at the normal game area. Larger
+		// *game* viewports cap the raster work; changing desktop mode does not.
+		native_raster_scale = native_point_path && ibuf->depth == 8
+			? (int64_t(draw_width)*draw_height*16 <= 2100000 ? 4
+				: int64_t(draw_width)*draw_height*4 <= 2100000 ? 2 : 1) : 1;
+		for (;;) {
+			const int texture_w = native_point_path ? draw_width * native_raster_scale : std::max(inter_width, w) + 2 * guard_band * scale;
+			const int texture_h = native_point_path ? draw_height * native_raster_scale : std::max(inter_height, h) + 2 * guard_band * scale;
+			screen_texture = SDL_CreateTexture(screen_renderer, desktop_displaymode.format, SDL_TEXTUREACCESS_STREAMING, texture_w, texture_h);
+			if (screen_texture || native_raster_scale == 1) break;
+			native_raster_scale /= 2;
+		}
 	}
 	if (screen_texture == nullptr) {
 		cout << "Couldn't create screen_texture: " << SDL_GetError() << std::endl;
@@ -763,16 +757,18 @@ bool Image_window::create_scale_surfaces(int w, int h, int bpp) {
 	// This is just to make sure that rects in screen_texture get copied exactly to screen_texture_a
 	SDL_SetTextureScaleMode(screen_texture, SDL_SCALEMODE_NEAREST);
 
-	if (screen_texture_a == nullptr) {
-		screen_texture_a = SDL_CreateTexture(
-				screen_renderer, desktop_displaymode.format, SDL_TEXTUREACCESS_TARGET, screen_texture->w, screen_texture->h);
-	}
-	if (screen_texture_a == nullptr) {
-		cout << "Couldn't create screen_texture_a: " << SDL_GetError() << std::endl;
-		return false;
-	}
 	SDL_SetTextureBlendMode(screen_texture, SDL_BLENDMODE_NONE);
-	SDL_SetTextureBlendMode(screen_texture_a, SDL_BLENDMODE_NONE);
+	if (!native_point_path) {
+		if (screen_texture_a == nullptr) {
+			screen_texture_a = SDL_CreateTexture(
+					screen_renderer, desktop_displaymode.format, SDL_TEXTUREACCESS_TARGET, screen_texture->w, screen_texture->h);
+		}
+		if (screen_texture_a == nullptr) {
+			cout << "Couldn't create screen_texture_a: " << SDL_GetError() << std::endl;
+			return false;
+		}
+		SDL_SetTextureBlendMode(screen_texture_a, SDL_BLENDMODE_NONE);
+	}
 
 	// lock screen_texture to get its actual format in case it is different
 	// from desktop_displaymode.format for some reason
@@ -787,8 +783,6 @@ bool Image_window::create_scale_surfaces(int w, int h, int bpp) {
 	SDL_UnlockTexture(screen_texture);
 	locked_screen_texture = nullptr;
 
-	int draw_width  = inter_width / scale + 2 * guard_band;
-	int draw_height = inter_height / scale + 2 * guard_band;
 	if (!(draw_surface = SDL_CreateSurface(draw_width, draw_height, SDL_GetPixelFormatForMasks(ibuf->depth, 0, 0, 0, 0)))) {
 		cerr << "Couldn't create draw surface" << endl;
 		free_surface();
@@ -800,8 +794,19 @@ bool Image_window::create_scale_surfaces(int w, int h, int bpp) {
 		return false;
 	}
 
-	// Scale using 'fill_scaler' only
-	if (scaler == fill_scaler || scale == 1 || (fill_scaler == SDLScaler && (scaler == point || scaler == bilinear))) {
+	// Point+Point skips both CPU scaling phases. The streaming texture
+	// contains the unscaled, palette-expanded image and the GPU performs
+	// the only magnification when it draws to the actual window.
+	if (native_point_path) {
+		inter_surface = draw_surface;
+		// The main Bilinear option requests linear filtering. Point uses
+		// the selected fill filter for non-nominal stretches. There is
+		// still only one GPU resampling operation.
+		const bool nominal = std::abs(world_dest.w - inter_width) < 0.01f
+			&& std::abs(world_dest.h - inter_height) < 0.01f;
+		const bool linear = scaler == bilinear || (!nominal && fill_scaler == bilinear);
+		SDL_SetTextureScaleMode(screen_texture, linear ? SDL_SCALEMODE_LINEAR : SDL_SCALEMODE_NEAREST);
+	} else if (scaler == fill_scaler || scale == 1 || (fill_scaler == SDLScaler && (scaler == point || scaler == bilinear))) {
 		// Use nearest scale mode if the scaler is point otherwise use linear
 		SDL_SetTextureScaleMode(
 				screen_texture_a, (fill_scaler == SDLScaler && scaler == point) ? SDL_SCALEMODE_NEAREST : SDL_SCALEMODE_LINEAR);
@@ -824,11 +829,17 @@ bool Image_window::create_scale_surfaces(int w, int h, int bpp) {
 	}
 
 	paletted_surface = draw_surface;
+	const char* backend = SDL_GetRendererName(screen_renderer);
+	cout << "GLIDE06: " << (native_point_path ? "native point" : "legacy scaler")
+		 << " renderer=" << (backend ? backend : "unknown")
+		 << " display=" << w << "x" << h << " dest=" << world_dest.x << "," << world_dest.y << " " << world_dest.w << "x" << world_dest.h << " world=" << draw_width - 2 * guard_band
+		 << "x" << draw_height - 2 * guard_band << " upload=" << screen_texture->w
+		 << "x" << screen_texture->h << " raster=" << native_raster_scale << " vsync=" << vsync << std::endl;
 
 	// Set UI config for UiLayerGameWorldCoords
 
-	set_ui_layer_config(UiLayerFullScreenBilinear, w, h, NoScaler, Fill, bilinear, true);
-	set_ui_layer_config(UiLayerFullScreenPoint, w, h, NoScaler, Fill, point, true);
+	set_ui_layer_config(UiLayerFullScreenBilinear, w, h, NoScaler, Fit, bilinear, true);
+	set_ui_layer_config(UiLayerFullScreenPoint, w, h, NoScaler, Fit, point, true);
 
 	return true;
 }
@@ -873,6 +884,13 @@ bool Image_window::try_scaler(int w, int h) {
  */
 
 void Image_window::free_surface() {
+	// Release any render target before freeing its texture, and detach the
+	// high-resolution paint pointer before releasing its indexed surface.
+	if (screen_renderer) SDL_SetRenderTarget(screen_renderer, nullptr);
+	if (visual_raster_active) end_visual_raster();
+	native_point_ready = false;
+	visual_raster_ready = visual_raster_active = false;
+	if (visual_surface) { SDL_DestroySurface(visual_surface); visual_surface = nullptr; }
 	scalefx_gpu.reset();
 	if (inter_surface != nullptr && inter_surface != draw_surface) {
 		SDL_DestroySurface(inter_surface);
@@ -893,11 +911,7 @@ void Image_window::free_surface() {
 	draw_surface     = nullptr;
 	ibuf->bits       = nullptr;
 	free_layer_textures();
-	if (screen_renderer != nullptr) {
-		SDL_DestroyRenderer(screen_renderer);
-	}
-	screen_renderer = nullptr;
-
+	// Renderer destruction is reserved for the destructor, after its textures.
 	for (auto& surf : layer_dst32_surfaces) {
 		if (surf) {
 			SDL_DestroySurface(surf);
@@ -920,24 +934,37 @@ std::unique_ptr<Image_buffer> Image_window::create_buffer(
  *   Window was resized.
  */
 
-void Image_window::resized(
+bool Image_window::resized(
 		unsigned int neww, unsigned int newh, bool newfs, unsigned int newgw, unsigned int newgh, int newsc, int newscaler,
 		FillMode fmode, int fillsclr) {
-	if (paletted_surface) {
-		/* if (neww == display_surface->w && newh == display_surface->h &&
-			newsc == scale && scaler == newscaler &&
-			newgw == game_width && newgh == game_height)
-			return; */     // Nothing changed.
-		free_surface();    // Delete old image.
-	}
-	scale       = newsc;
-	scaler      = newscaler;
-	fullscreen  = newfs;
-	game_width  = newgw;
+	const int oldw = requested_display_width, oldh = requested_display_height;
+	const int oldgw = requested_game_width, oldgh = requested_game_height;
+	const int oldsc = scale, oldscaler = scaler, oldfillscaler = fill_scaler;
+	const bool oldfs = fullscreen;
+	const auto oldfill = fill_mode;
+	scale = newsc;
+	scaler = newscaler;
+	fullscreen = newfs;
+	game_width = newgw;
 	game_height = newgh;
-	fill_mode   = fmode;
+	fill_mode = fmode;
 	fill_scaler = fillsclr;
-	create_surface(neww, newh);    // Create new one.
+	try {
+		create_surface(neww, newh);
+		return true;
+	} catch (const std::exception& e) {
+		SDL_Log("GLIDE06 VIDEO: preview failed, restoring previous settings: %s; SDL: %s", e.what(), SDL_GetError());
+		// Rebuild the last working state. The menu must not save failed values.
+		scale = oldsc;
+		scaler = oldscaler;
+		fullscreen = oldfs;
+		game_width = oldgw;
+		game_height = oldgh;
+		fill_mode = oldfill;
+		fill_scaler = oldfillscaler;
+		create_surface(oldw, oldh);
+		return false;
+	}
 }
 
 /*
@@ -945,6 +972,14 @@ void Image_window::resized(
  */
 
 void Image_window::show(int x, int y, int w, int h) {
+	if (game_frame_owned && !scene_mode) {
+		pending_world_upload = true;
+		return;
+	}
+	if (visual_raster_active) {
+		pending_world_upload = true;
+		return;
+	}
 	PerformanceTimer::paintPerfMetrics();
 	SDL_ClearError();
 
@@ -962,6 +997,11 @@ void Image_window::show(int x, int y, int w, int h) {
 	// call EndPaintIntoGuardBand just in case. It is safe to call it when not
 	// needed
 	EndPaintIntoGuardBand();
+
+	if (native_point_path) {
+		if (draw_native_point(!scene_mode, true)) pending_world_upload = false;
+		return;
+	}
 
 	int srcx = 0;
 	int srcy = 0;
@@ -1198,26 +1238,8 @@ void Image_window::show(int x, int y, int w, int h) {
  *   Toggle fullscreen.
  */
 void Image_window::toggle_fullscreen() {
-	int w;
-	int h;
-
-	w = display_height;
-	h = display_height;
-
-	if (fullscreen) {
-		cout << "Switching to windowed mode." << endl;
-	} else {
-		cout << "Switching to fullscreen mode." << endl;
-	}
-	/* First see if it's allowed.
-	 * for now this is preventing the switch to fullscreen
-	 *if ( VideoModeOK(w, h, !fullscreen) )
-	 */
-	{
-		free_surface();    // Delete old.
-		fullscreen = !fullscreen;
-		create_surface(w, h);    // Create new.
-	}
+	resized(requested_display_width, requested_display_height, !fullscreen,
+		requested_game_width, requested_game_height, scale, scaler, fill_mode, fill_scaler);
 }
 
 void Image_window::BeginPaintIntoGuardBand(int* x, int* y, int* w, int* h) {
@@ -1239,7 +1261,7 @@ void Image_window::BeginPaintIntoGuardBand(int* x, int* y, int* w, int* h) {
 	// adjust ibuf and game dimension things so we can draw into the right and
 	// bottom guardband to avoid blacklines when scalers read the guardband.
 	// Only apply these temporary changes once until EndPaintIntoGuardBand().
-	if (ShouldPaintIntoGuardband() && !guardband_paint_active) {
+	if (!native_point_path && ShouldPaintIntoGuardband() && !guardband_paint_active) {
 		// Adjust clip rect on the buffer
 		int cx, cy, cw, ch;
 		ibuf->get_clip(cx, cy, cw, ch);
@@ -1363,14 +1385,14 @@ void Image_window::screen_to_game(int sx, int sy, bool fast, int& gx, int& gy) {
 		return;
 	}
 	if (fast) {
-		gx = sx + get_start_x();
-		gy = sy + get_start_y();
+		gx = sx - int(world_dest.x) + get_start_x();
+		gy = sy - int(world_dest.y) + get_start_y();
 		if (Mouse::mouse()) {
 			Mouse::mouse()->apply_fast_offset(gx, gy);
 		}
 	} else {
-		gx = (sx * inter_width) / (scale * get_display_width()) + get_start_x();
-		gy = (sy * inter_height) / (scale * get_display_height()) + get_start_y();
+		gx = int(std::floor((sx - world_dest.x) * get_full_width() / world_dest.w)) + get_start_x();
+		gy = int(std::floor((sy - world_dest.y) * get_full_height() / world_dest.h)) + get_start_y();
 	}
 }
 
@@ -1385,134 +1407,21 @@ void Image_window::game_to_screen(int gx, int gy, bool fast, int& sx, int& sy) {
 		if (Mouse::mouse()) {
 			Mouse::mouse()->unapply_fast_offset(gx, gy);
 		}
-		sx = gx - get_start_x();
-		sy = gy - get_start_y();
+		sx = gx - get_start_x() + int(world_dest.x);
+		sy = gy - get_start_y() + int(world_dest.y);
 	} else {
-		sx = ((gx - get_start_x()) * scale * get_display_width()) / inter_width;
-		sy = ((gy - get_start_y()) * scale * get_display_height()) / inter_height;
+		sx = int(std::lround(world_dest.x + (gx - get_start_x()) * world_dest.w / get_full_width()));
+		sy = int(std::lround(world_dest.y + (gy - get_start_y()) * world_dest.h / get_full_height()));
 	}
 }
 
 bool Image_window::get_draw_dims(int sw, int sh, int scale, FillMode fillmode, int& gw, int& gh, int& iw, int& ih) {
-	// Handle each type separately
-
-	if (fillmode == Fill) {
-		if (gw == 0 || gh == 0) {
-			gw = sw / scale;
-			gh = sh / scale;
-		}
-
-		iw = gw * scale;
-
-		ih = gh * scale;
-	} else if (fillmode == Fit) {
-		if (gw == 0 || gh == 0) {
-			gw = sw / scale;
-			gh = sh / scale;
-		}
-
-		// Height determines the scaling factor
-		if (sw * gh >= sh * gw) {
-			ih = gh * scale;
-			// iw = sw * gh * scale / sh >= gw * scale => L&R bands
-			iw = (sw * ih) / (sh);
-		}
-		// Width determines the scaling factor
-		else {
-			iw = gw * scale;
-			// ih = sh * gw * scale / sw >  gh * scale => T&B bands
-			ih = (sh * iw) / (sw);
-		}
-	} else if (fillmode == AspectCorrectFit) {
-		if (gw == 0 || gh == 0) {
-			gw = sw / scale;
-			gh = (sh * 5) / (scale * 6);
-		}
-
-		// Height determines the scaling factor
-		if (sw * gh * 6 >= sh * gw * 5) {
-			if (gh == (sh * 5) / (scale * 6)) {
-				ih = (sh * 5) / 6;
-			} else {
-				ih = gh * scale;
-			}
-			// iw = 6 * sw * gh * scale / 5 * sh >= gw * scale => L&R bands
-			iw = (sw * ih * 6) / (sh * 5);
-		}
-		// Width determines the scaling factor
-		else {
-			if (gw == sw / scale) {
-				iw = sw;
-			} else {
-				iw = gw * scale;
-			}
-			// ih = 5 * sh * gw * scale / 6 * sw >  gh * scale => T&B bands
-			ih = (sh * iw * 5) / (sw * 6);
-		}
-	} else if (fillmode >= Centre && fillmode < (1 << 16)) {
-		const int  factor        = 2 + ((fillmode - Centre) / 2);
-		const int  aspect_factor = (fillmode & 1) ? 5 : 6;
-		const bool auto_game     = (gw == 0 || gh == 0);
-
-		if (auto_game) {
-			gw = (sw * 2) / (factor * scale);
-			gh = (sh * aspect_factor) / (3 * factor * scale);
-		}
-
-		iw = (sw * 2) / factor;
-		ih = (sh * aspect_factor) / (3 * factor);
-
-		if (auto_game) {
-			if (gw * scale > iw) {
-				gw = iw / scale;
-			}
-
-			if (gh * scale > ih) {
-				gh = ih / scale;
-			}
-		} else {
-			// For an explicit game area (e.g. fixed 320x200), keep the logical
-			// size stable and expand the intermediate surface as needed so the
-			// view remains visible in centered/aspect-correct modes.
-			iw = std::max(iw, gw * scale);
-			ih = std::max(ih, gh * scale);
-		}
-	} else {
-		const int fw = fillmode & 0xFFFF;
-		const int fh = (fillmode >> 16) & 0xFFFF;
-
-		if (!fw || !fh) {
-			return false;
-		}
-
-		if (gw == 0 || gh == 0) {
-			gw = fw / scale;
-			gh = fh / scale;
-		}
-
-		if (fw > sw) {
-			gw = (gw * sw) / fw;
-			iw = gw * scale;
-		} else {
-			iw = (sw * gw * scale) / fw;
-		}
-
-		if (fh > sh) {
-			gh = (gh * sh) / fh;
-			ih = gh * scale;
-		} else {
-			ih = (sh * gh * scale) / fh;
-		}
-	}
-
-	// If there is a rounding error don't scale twice, just centre
-	if (iw == (sw / scale) * scale) {
-		iw = sw;
-	}
-	if (ih == (sh / scale) * scale) {
-		ih = sh;
-	}
-
+	if (sw <= 0 || sh <= 0 || scale <= 0) return false;
+	const auto l = glide_video::layout(sw, sh, gw, gh, scale, fillmode);
+	gw = l.game_w;
+	gh = l.game_h;
+	iw = gw * std::clamp(scale, 1, 16);
+	ih = gh * std::clamp(scale, 1, 16);
 	return true;
 }
 
@@ -2288,8 +2197,151 @@ void Image_window::composite_layers() {
 	}
 }
 
+// One retained streaming texture is shared by native scenes and the
+// fixed-resolution high-precision gameplay raster. Only the current
+// rectangle is uploaded; desktop scaling remains a GPU operation.
+bool Image_window::begin_visual_raster() {
+	if (!native_point_path || native_raster_scale <= 1 || scene_mode || !draw_surface) return false;
+	if (!visual_surface) {
+		visual_surface = SDL_CreateSurface(draw_surface->w * native_raster_scale,
+			draw_surface->h * native_raster_scale, SDL_PIXELFORMAT_INDEX8);
+		if (!visual_surface || !SDL_SetSurfacePalette(visual_surface, SDL_GetSurfacePalette(draw_surface))) {
+			if (visual_surface) SDL_DestroySurface(visual_surface);
+			visual_surface = nullptr;
+			SDL_Log("GLIDE06: subpixel surface unavailable: %s", SDL_GetError());
+			native_raster_scale = 1;
+			return false;
+		}
+	}
+	static_cast<Image_buffer8*>(ibuf)->begin_visual_raster(static_cast<unsigned char*>(visual_surface->pixels),
+		visual_surface->pitch,visual_surface->w,visual_surface->h,native_raster_scale,guard_band);
+	visual_raster_active = true;
+	visual_raster_ready = false;
+	return true;
+}
+
+void Image_window::set_visual_raster_phase(double x, double y) {
+	if (visual_raster_active) static_cast<Image_buffer8*>(ibuf)->set_visual_phase(x,y);
+}
+
+void Image_window::end_visual_raster() {
+	if (!visual_raster_active) return;
+	static_cast<Image_buffer8*>(ibuf)->end_visual_raster();
+	visual_raster_active = false;
+	visual_raster_ready = true;
+	// Derive the native backing pixels from the one completed raster. The
+	// engine's legacy partial paint and savegame thumbnail still read this
+	// buffer; no second scene render is performed.
+	const auto* src = static_cast<const unsigned char*>(visual_surface->pixels);
+	auto* dst = static_cast<unsigned char*>(draw_surface->pixels);
+	const int n = native_raster_scale, center = n/2;
+	for (int y=0; y<draw_surface->h; ++y) {
+		const auto* row = src+(y*n+center)*visual_surface->pitch;
+		auto* out = dst+y*draw_surface->pitch;
+		for(int x=0;x<draw_surface->w;++x) out[x]=row[x*n+center];
+	}
+}
+
+void Image_window::refresh_display_sync() {
+	if (!screen_renderer || !screen_window) return;
+	const auto id = SDL_GetDisplayForWindow(screen_window);
+	const auto* mode = SDL_GetCurrentDisplayMode(id);
+	const double hz = mode ? (mode->refresh_rate_numerator && mode->refresh_rate_denominator
+		? double(mode->refresh_rate_numerator) / mode->refresh_rate_denominator : mode->refresh_rate) : 0;
+	const char* backend = SDL_GetRendererName(screen_renderer);
+	// Only claim native synchronization on the verified D3D11 backend.
+	// SDL may emulate VSync with a software delay for other drivers.
+	const bool native = backend && SDL_strcmp(backend, "direct3d11") == 0;
+	const int wanted = native ? glide_sync_interval(hz) : 0;
+	if (active_sync_interval == wanted && sync_display_id == id && sync_refresh_hz == hz) return;
+	int confirmed = 0;
+	bool synced = wanted > 0 && SDL_SetRenderVSync(screen_renderer, wanted)
+		&& SDL_GetRenderVSync(screen_renderer, &confirmed) && confirmed == wanted;
+	if (!synced && wanted > 1) {
+		// Try one refresh if the backend rejects a positive divisor.
+		synced = SDL_SetRenderVSync(screen_renderer, 1)
+			&& SDL_GetRenderVSync(screen_renderer, &confirmed) && confirmed == 1;
+	}
+	if (!synced) {
+		// Never impose a software cap while VSync is enabled.
+		if (!SDL_SetRenderVSync(screen_renderer, 0))
+			throw exult_exception("GLIDE06 could not disable unsupported swap interval");
+		confirmed = 0;
+	}
+	hardware_sync = synced;
+	active_sync_interval = confirmed;
+	sync_refresh_hz = hz;
+	sync_display_id = id;
+	config->set("config/video/vsync", confirmed, false);
+	cout << "GLIDE06 SYNC: " << (synced ? "hardware-vsync" : "UNSYNCED software fallback")
+		 << " renderer=" << (backend ? backend : "unknown") << " monitor=" << id
+		 << " refresh=" << hz << " interval=" << confirmed
+		 << " target=" << sync_target_hz() << endl;
+}
+
+bool Image_window::display_sync_statistics(std::uint32_t& present_count, std::uint32_t& refresh_count) const {
+#if defined(_WIN32)
+	if (!hardware_sync || !screen_renderer) return false;
+	auto* swapchain = static_cast<IDXGISwapChain1*>(SDL_GetPointerProperty(
+		SDL_GetRendererProperties(screen_renderer), SDL_PROP_RENDERER_D3D11_SWAPCHAIN_POINTER, nullptr));
+	DXGI_FRAME_STATISTICS stats{};
+	if (!swapchain || FAILED(swapchain->GetFrameStatistics(&stats))) return false;
+	present_count = stats.PresentCount;
+	refresh_count = stats.PresentRefreshCount;
+	return true;
+#else
+	(void)present_count; (void)refresh_count;
+	return false;
+#endif
+}
+
+bool Image_window::present_game_frame(bool repaint) {
+	// Direct requests made by logic are consolidated here. No second swap
+	// or partial-paint present can intervene during a managed game frame.
+	const bool upload = repaint || pending_world_upload || !native_point_ready;
+	const bool ok = draw_native_point(upload && !scene_mode, true);
+	if (ok) pending_world_upload = false;
+	return ok;
+}
+
+bool Image_window::draw_native_point(bool upload_world, bool present) {
+	if (!screen_renderer || !screen_texture || !draw_surface) return false;
+	if (upload_world) {
+		SDL_Surface* frame = visual_raster_ready && visual_surface ? visual_surface : draw_surface;
+		const int n = frame == visual_surface ? native_raster_scale : 1;
+		SDL_Rect upload{0,0,frame->w,frame->h};
+		SDL_Surface* pixels = nullptr;
+		if (!SDL_LockTextureToSurface(screen_texture, &upload, &pixels)) {
+			SDL_Log("GLIDE06: texture lock failed: %s", SDL_GetError());
+			return false;
+		}
+		const bool converted = SDL_BlitSurface(frame, nullptr, pixels, nullptr);
+		SDL_UnlockTexture(screen_texture);
+		native_point_ready = converted;
+		if (!converted) {
+			SDL_Log("GLIDE06: palette conversion failed: %s", SDL_GetError());
+			return false;
+		}
+		uploaded_raster_scale = n;
+	}
+	if (!SDL_SetRenderTarget(screen_renderer, nullptr) || !SDL_RenderClear(screen_renderer)) return false;
+	if (native_point_ready) {
+		const int n = uploaded_raster_scale;
+		const SDL_FRect source{float(guard_band*n),float(guard_band*n),
+			float((draw_surface->w-2*guard_band)*n),float((draw_surface->h-2*guard_band)*n)};
+		if (!SDL_RenderTexture(screen_renderer, screen_texture, &source, &world_dest)) return false;
+	}
+	composite_layers();
+	return !present || SDL_RenderPresent(screen_renderer);
+}
+
 void Image_window::UpdateRect(SDL_FRect* dirtyRect, SDL_FRect* fullRect, bool for_screenshot, bool already_updated) {
 	auto perfcounter = PerformanceTimer::GetScopedPerfTimer(__func__);
+	if (native_point_path) {
+		// screenshot() enters here with for_screenshot=true; no extra present.
+		draw_native_point(false, !for_screenshot);
+		return;
+	}
 
 	{
 		static SDL_FRect last_fullrect = {};
@@ -2356,7 +2408,7 @@ int Image_window::VideoModeOK(int width, int height, bool fullscreen, int bpp) {
 		Uint32                 Gmask;
 		Uint32                 Bmask;
 		Uint32                 Amask;
-		if (SDL_GetMasksForPixelFormat(mode->format, &nbpp, &Rmask, &Gmask, &Bmask, &Amask) && mode->w >= width && mode->h >= height
+		if (mode && SDL_GetMasksForPixelFormat(mode->format, &nbpp, &Rmask, &Gmask, &Bmask, &Amask) && mode->w >= width && mode->h >= height
 			&& ((bpp == nbpp) || (bpp == 0 && (nbpp == 16 || nbpp == 32)))) {
 			return nbpp;
 		}
@@ -2364,7 +2416,7 @@ int Image_window::VideoModeOK(int width, int height, bool fullscreen, int bpp) {
 	}
 
 	SDL_DisplayMode** modes = SDL_GetFullscreenDisplayModes(SDL_GetPrimaryDisplay(), nullptr);
-	for (int j = 0; modes[j]; j++) {
+	for (int j = 0; modes && modes[j]; j++) {
 		int    nbpp;
 		Uint32 Rmask;
 		Uint32 Gmask;

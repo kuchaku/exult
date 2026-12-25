@@ -306,6 +306,9 @@ void Time_queue::resume(uint32 curtime) {
 			it.pause_added = 0;    // Mark as adjusted
 		}
 	}
+	// Only some deadlines were shifted. Restore chronological ordering
+	// before activate0() examines the head; equal deadlines stay stable.
+	data.sort();
 }
 
 /*

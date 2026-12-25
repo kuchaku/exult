@@ -1,0 +1,111 @@
+--- a/actors.cc
++++ b/actors.cc
+@@ -2117,7 +2117,7 @@
+             const int stock = get_framenum() & 15;
+             if (phase >= 0 && walk02::eligible(npc_num == 0, stock, step_index)) {
+                 visual = walk03::frame(get_shapenum(), get_framenum() & 48, phase, GAME_BG,
+-                        get_info().get_shape_class() == Shape_info::human);
++                        get_info().get_shape_class() == Shape_info::human, npc_num == 0 || party_id >= 0);
+                 // Don't display a replacement body with an invalid grip if a
+                 // native weapon would have been visible in the stock pose.
+                 if (visual.body && spots[lhand]) {
+--- a/walk03_render.h
++++ b/walk03_render.h
+@@ -5,6 +5,7 @@
+ #include "walk03_config.h"
+ #include "walk03_pixels.h"
+ #include "walk05_match.h"
++#include "walk06_shape_key.h"
+ #include "files/U7file.h"
+ #include "fnames.h"
+ #include "shapeid.h"
+@@ -110,15 +111,15 @@
+     }return r;
+ }
+ class Assets {
+-    std::map<int,Reference> refs;
+-    std::map<int,Cycle> cycles;
++    std::map<Shape_key,Reference> refs;
++    std::map<Shape_key,Cycle> cycles;
+     Palette palette{},si_palette{};
+     bool palette_ok=false,si_palette_ok=false,si_palette_loaded=false;
+     bool last_bg=true;
+     bool game_initialized=false;
+     unsigned generation=0;
+     bool initialized=false;
+-    static int key(int shape,int dir){return shape*64+dir;}
++    static Shape_key key(int shape,int dir){return shape_key(shape,dir);}
+     void load_reference(){
+         refs.clear();
+         std::ifstream f("walk03/reference.dat",std::ios::binary);
+@@ -239,9 +240,13 @@
+         c.count=4;return true;
+     }
+ public:
+-    Render_pose get(int shape,int dir,double phase,bool bg,bool human){
++    Render_pose get(int shape,int dir,double phase,bool bg,bool human,bool party_member){
+         auto& r=runtime();
+-        if(shape<0||shape>1023||dir<0||dir>48||dir%16||phase<0)return {};
++        if(shape<0||dir<0||dir>48||dir%16||phase<0)return {};
++        auto& shapes=Shape_manager::get_instance()->get_shapes();
++        // SI's blonde Avatar is 1028/1029; other skin/import IDs are
++        // extended too. Ask the actual loaded shape file, not a 10-bit cap.
++        if(!valid_shape(shape,shapes.get_num_shapes(),shapes.is_shape_imported(shape)))return {};
+         if(!initialized||generation!=r.graphics_generation){
+             generation=r.graphics_generation;initialized=true;cycles.clear();load_reference();
+             si_palette_loaded=false;
+@@ -250,8 +255,9 @@
+             game_initialized=true;last_bg=bg;cycles.clear();si_palette_loaded=false;
+         }
+         if(!bg&&!si_palette_loaded)load_si_palette();
+-        const int k=key(shape,dir)+(bg?0:65536);
++        const auto k=key(shape,dir); // game switch clears the cache; no ID packing
+         auto* reference=ShapeID(shape,dir|1).get_shape();
++        if(!reference)return {};
+         auto old=cycles.find(k);
+         if(old==cycles.end()||old->second.reference!=reference){
+             Cycle c;c.reference=reference;
+@@ -271,18 +277,20 @@
+         }
+         auto& cycle=old->second;
+         if(!cycle.custom){
+-            if(!r.settings.npcs||!human||!cycle.can_auto)return {};
++            if(!automatic_allowed(r.settings.npcs,party_member,human)||!cycle.can_auto)return {};
+             if(!cycle.auto_attempted){
+                 cycle.auto_attempted=true;
+-                build_npc(cycle,shape,dir);
++                const bool ok=build_npc(cycle,shape,dir);
++                if(!bg&&party_member)std::cout<<"WALK06: SI party shape "<<shape<<"/"<<dir
++                    <<(ok?" uses native synthesized cycle":" has no compatible cycle; stock fallback")<<"\n";
+             }
+         }
+         return cycle.get(phase);
+     }
+ };
+-inline Render_pose frame(int shape,int dir,double phase,bool bg,bool human){
++inline Render_pose frame(int shape,int dir,double phase,bool bg,bool human,bool party_member){
+     if(!runtime().settings.enabled)return {};
+-    static Assets assets;return assets.get(shape,dir,phase,bg,human);
++    static Assets assets;return assets.get(shape,dir,phase,bg,human,party_member);
+ }
+ }
+ #endif
+--- /dev/null
++++ b/walk06_shape_key.h
+@@ -0,0 +1,16 @@
++// WALK06: native shape domain, including extended and imported Avatar skins.
++// SPDX-License-Identifier: GPL-2.0-or-later
++#ifndef EXULT_WALK06_SHAPE_KEY_H
++#define EXULT_WALK06_SHAPE_KEY_H
++#include <utility>
++namespace walk03 {
++using Shape_key=std::pair<int,int>;
++constexpr bool valid_shape(int shape,int shape_count,bool imported) {
++    return shape>=0&&(shape<shape_count||imported);
++}
++constexpr Shape_key shape_key(int shape,int dir){return {shape,dir};}
++constexpr bool automatic_allowed(bool npc_enabled,bool party_member,bool human){
++    return human&&(npc_enabled||party_member);
++}
++}
++#endif

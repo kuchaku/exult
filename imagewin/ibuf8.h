@@ -23,17 +23,28 @@
 #define INCL_IBUF8 1
 
 #include "imagebuf.h"
+#include "visual_raster.h"
 
 /*
  *  An 8-bit image buffer:
  */
 class Image_buffer8 : public Image_buffer {
 	bool bits_owned;
+	Visual_raster visual_raster;
+	TileRect visual_clip() { int x,y,w,h; get_clip(x,y,w,h); return TileRect(x,y,w,h); }
+	void paint_visual_rle(int xoff, int yoff, const unsigned char* in, const unsigned char* remap);
 
 	// Private ctor. for Image_window8.
 	Image_buffer8(unsigned int w, unsigned int h, Image_buffer*) : Image_buffer(w, h, 8), bits_owned(false) {}
 
 public:
+	void begin_visual_raster(unsigned char* pixels, int pitch, int w, int h, int scale, int margin) {
+		visual_raster.begin(pixels, pitch, w, h, scale, offset_x + margin, offset_y + margin);
+		visual_raster.clear(0);
+	}
+	void end_visual_raster() { visual_raster.end(); }
+	void set_visual_phase(double x, double y) { visual_raster.phase(x,y); }
+	bool visual_raster_active() const { return bool(visual_raster); }
 	Image_buffer8(unsigned int w, unsigned int h) : Image_buffer(w, h, 8), bits_owned(true) {
 		bits = new unsigned char[w * h];
 	}
@@ -97,10 +108,11 @@ public:
 
 	// Get/put a single pixel.
 	unsigned char get_pixel8(int x, int y) override {
-		return bits[y * line_width + x];
+		return visual_raster ? visual_raster.get(x,y) : bits[y * line_width + x];
 	}
 
 	void put_pixel8(unsigned char pix, int x, int y) override {
+		if (visual_raster) { visual_raster.fill(pix,x,y,1,1,visual_clip()); return; }
 		if (x >= clipx && x < clipx + clipw && y >= clipy && y < clipy + cliph) {
 			bits[y * line_width + x] = pix;
 		}
